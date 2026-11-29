@@ -1290,6 +1290,19 @@ export function namesKnownTopic(index: SearchIndex, message: string) {
   return queryEntityWords(query).some((word) => index.blocks.some((block) => blockNameHasWord(block, word)))
 }
 
+// A single distinctive word in a product name may identify several variants.
+// Do not guess when other entity words remain unmatched or the list is too large.
+export function findProductNameVariants(index: SearchIndex, message: string): IndexedBlock[] {
+  const query = correctQueryTypos(index, message)
+  const entities = queryEntityWords(query)
+  if (entities.length !== 1) return []
+  const matches = index.blocks.filter((block) =>
+    block.document.section === 'productos' && Boolean(block.fields.name) &&
+    blockNameHasWord(block, entities[0]),
+  )
+  return matches.length >= 2 && matches.length <= 10 ? matches : []
+}
+
 function isLocationBlock(block: IndexedBlock) {
   return (
     block.document.section === 'general' &&
