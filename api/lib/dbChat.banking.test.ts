@@ -80,9 +80,7 @@ test('live chat uses active tenant banking data and replaces model-generated acc
     }
     const direct = await generateDbAgentAnswer(input, { autocuratorEnabled: false })
     assert.ok(direct.answer.includes(banking))
-    assert.match(direct.answer, /Una vez realizado el pago, envía el comprobante \(captura o foto\) por WhatsApp al número oficial \+52 1 662 335 8779/)
-    assert.match(direct.answer, /enlace de la plataforma online y cualquier información adicional/)
-    assert.match(direct.answer, /También puedes llamar al \(662\) 212-0623/)
+    assert.doesNotMatch(direct.answer, /662 335 8779|662\) 212-0623|inscripción|curso/)
     assert.deepEqual(direct.sources.map((source) => source.id), ['general'])
     assert.equal(direct.autoEval.blocked, false)
     assert.equal(modelCalls, 0)
