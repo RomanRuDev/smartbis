@@ -2201,6 +2201,22 @@ function resolvePricePaymentTopic(index: SearchIndex, message: string, history: 
   return classify(namedCatalogCards(index, adSearchText(referralContext), section))
 }
 
+function findPartialCourseName(index: SearchIndex, message: string): IndexedBlock | null {
+  if (namedCatalogSection(message) === 'productos') return null
+  const words = [...new Set(correctQueryTypos(index, message).split(' ').filter((word) =>
+    word.length >= 3 && !COURSE_QUERY_STOP_WORDS.has(word) && !COURSE_DATE_QUESTION_WORDS.has(word) &&
+    !COURSE_MODALITY_WORDS.has(word) && !COURSE_LIST_FILLER.has(word) &&
+    !/^(?:horario|horarios|cual|que|saber|necesito|quiero|puedo|por|favor|linea)$/.test(word)))]
+  if (words.filter((word) => !COURSE_GENERIC_NAME_WORDS.has(word)).length < 2) return null
+  const matches = index.blocks.filter((block) => {
+    if (block.document.section !== 'cursos' || !/^\s*\[CURSO\]/m.test(block.body) || !block.fields.name) return false
+    const nameWords = normalizeText(block.fields.name).split(' ')
+    return !conflictingCourseQualifiers(words, nameWords) &&
+      words.every((word) => nameWords.some((nameWord) => courseTokensMatch(word, nameWord)))
+  })
+  return matches.length === 1 ? matches[0] : null
+}
+
 type CourseDetailsFollowUp =
   | { kind: 'selected'; card: IndexedBlock }
   | { kind: 'clarify'; names: string[] }
@@ -2610,8 +2626,16 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
     : ''
   const currentTopicCard = contextTopic?.kind === 'selected' ? contextTopic.card : correctedNamedCard
   const generalCourseInfo = /\b(?:informacion|informes|info|detalles?|ficha|saber sobre|cuentame (?:del|sobre el) curso)\b/.test(correctedMessage)
-  const scheduleCard = currentTopicCard || (namedCards.length === 1 ? namedCards[0] : null)
-  if (generalCourseInfo && !retrieval.askedSchedule && contextTopic?.kind !== 'clarify' && scheduleCard?.document.section === 'cursos') {
+  const asksCourseSchedule = /\bhorarios?\b/.test(normalizeText(input.message))
+  const scheduleContext = asksCourseSchedule && !namedCards.length && !mentionsNewCatalogTopic(index, input.message)
+    ? resolvePricePaymentTopic(index, input.message, topicHistory, input.referralContext || '')
+    : null
+  const scheduleCard = (scheduleContext?.kind === 'selected' ? scheduleContext.card : null) ||
+    currentTopicCard || (namedCards.length === 1 ? namedCards[0] : null) ||
+    ((generalCourseInfo || asksCourseSchedule) ? findPartialCourseName(index, input.message) : null)
+  if ((generalCourseInfo || asksCourseSchedule) && retrieval.askedSchedule?.card !== scheduleCard &&
+    (contextTopic?.kind !== 'clarify' || scheduleContext?.kind === 'selected') &&
+    scheduleContext?.kind !== 'clarify' && scheduleCard?.document.section === 'cursos') {
     const resolvedSchedule = findAskedCourseSchedule(index.blocks, `horario ${scheduleCard.fields.name}`)
     if (resolvedSchedule?.card === scheduleCard) {
       const scheduleBlock = `[HORARIO DEL CURSO PREGUNTADO]\nEl horario documentado de ${scheduleCard.fields.name} es: ${resolvedSchedule.schedule}\nSi el cliente pregunta por el horario o pide información general del curso, incluye este dato. No lo atribuyas a otra modalidad ni agregues una zona horaria que no esté documentada.`
@@ -2753,7 +2777,9 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
       buildEnrollmentInterestReply(input.message, input.history || [])
   // These two never reach the model: the list comes from the dated schedule and the
   // bare "más información" only asks what the customer is looking for
-  const followUpClarification = contextTopic?.kind === 'clarify'
+  const followUpClarification = scheduleContext?.kind === 'clarify'
+    ? `¿Te refieres a ${scheduleContext.cards.map((card) => card.fields.name.replace(/[.\s]+$/, '')).join(' o ')}?`
+    : contextTopic?.kind === 'clarify' && scheduleContext?.kind !== 'selected'
     ? `¿Te refieres a ${contextTopic.cards.map((card) => card.fields.name.replace(/[.\s]+$/, '')).join(' o ')}?`
     : courseFollowUp?.kind === 'clarify'
     ? courseFollowUp.names.length > 1
@@ -3113,7 +3139,7 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
     preserveFullAnswer: Boolean(fixedReply && (
       (syllabus && (answer === fixedReply || (beginnerReply && answer === `${fixedReply}\n\n${beginnerReply}`))) ||
       (combinedPricePayment && answer === fixedReply)
-    )),
+    ) || (askedSchedule && asksScheduleOrInfo && normalizeText(answer).includes(normalizeText(askedSchedule.schedule)))),
     sources: (salubelPayment ? index.documents.filter((document) => paymentSourceIds.includes(document.id)) : bankingQuestion || replacedBankingDetails
       ? [...new Map([...(bankingSource ? [bankingSource.document] : []), ...(bankingQuestion && combinedPriceReply && paymentCard ? [paymentCard.document] : []), ...(bankingQuestion && recordingFaqAnswer && recordingFaq ? [recordingFaq.document] : [])].map((document) => [document.id, document])).values()]
       : documents).map((document) => ({
