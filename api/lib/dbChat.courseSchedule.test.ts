@@ -47,6 +47,105 @@ test('the requested course schedule is retrieved from its card without losing ca
   assert.equal(findAskedCourseSchedule(index.blocks, 'horario de Lipoenzimas y Peptonas y Lipoenzimas'), null)
 })
 
+test('Fibroblast schedule stays available for abbreviated questions and contextual follow-ups', async () => {
+  const keys = ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'SUPABASE_PUBLISHABLE_KEY', 'LLM_API_KEY', 'LLM_BASE_URL'] as const
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
+  process.env.SUPABASE_URL = 'https://supabase.test'
+  process.env.SUPABASE_SECRET_KEY = 'test-secret'
+  process.env.SUPABASE_PUBLISHABLE_KEY = 'test-anon'
+  process.env.LLM_API_KEY = 'test-llm'
+  process.env.LLM_BASE_URL = 'https://model.test'
+  const originalFetch = globalThis.fetch
+  const tenantId = `schedule-fibroblast-${randomUUID()}`
+  const storePath = path.resolve(process.cwd(), 'clientsdata', '_meta_store', `pos_${tenantId}.json`)
+  const courseName = 'Fibroblast técnica para verrugas y manchas con Plasma Pen'
+  const courseContent = `[CURSO]
+Nombre del curso: ${courseName}.
+
+Descripción: Técnica avanzada de cauterización controlada.
+
+Modalidades: Online, Presencial
+
+Precio: Online: $595 MXN ($33 USD) / Presencial: $1350 MXN
+
+Horario: 10:00 am a 2:00 pm (Hora local de Hermosillo, Sonora)
+
+Incluye:
+Online: Práctica demostrativa.`
+  let activeContent = courseContent
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input))
+    if (url.hostname === 'supabase.test') return Response.json([{
+      id: 'courses', tenant_id: tenantId, title: 'cursos.md', doc_type: 'markdown', is_active: true,
+      updated_at: '2026-01-01', content_markdown: activeContent,
+    }])
+    assert.equal(url.hostname, 'model.test')
+    const body = JSON.parse(String(init?.body))
+    const judge = body.messages.some((item: { content: string }) => /juez|auto.curador/i.test(item.content))
+    const answer = judge ? JSON.stringify({ category: 'correct', reason: 'Respaldado por la ficha.' }) : `Curso ${courseName}\n\nTécnica avanzada. El costo online es $595 MXN.`
+    return Response.json({ choices: [{ message: { content: answer }, finish_reason: 'stop' }] })
+  }
+  try {
+    const index = createSearchIndex({ tenantId, documents: [{ ...document, content: courseContent }] })
+    assert.equal(findAskedCourseSchedule(index.blocks, `horario de ${courseName}`)?.schedule, '10:00 am a 2:00 pm (Hora local de Hermosillo, Sonora)')
+    const initial = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: 'Más información técnica de verrugas plasma pen online', history: [],
+    }, { autocuratorEnabled: false })
+    assert.match(initial.answer, /10:00 am a 2:00 pm/)
+    assert.equal(initial.preserveFullAnswer, true)
+    const history = [
+      { role: 'user' as const, content: 'Más información técnica de verrugas plasma pen online' },
+      { role: 'assistant' as const, content: `Curso ${courseName}\n\nTécnica avanzada. El costo online es $595 MXN.` },
+    ]
+    const followUp = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: 'Cual es el horario del curso', history,
+    }, { autocuratorEnabled: false })
+    assert.match(followUp.answer, /10:00 am a 2:00 pm/)
+    assert.match(followUp.answer, /Fibroblast/)
+    assert.equal(followUp.preserveFullAnswer, true)
+    const withCurator = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: 'Cual es el horario del curso', history,
+    }, { autocuratorEnabled: true })
+    assert.match(withCurator.answer, /10:00 am a 2:00 pm/)
+    assert.equal(withCurator.autoEval.blocked, false)
+    const afterClarification = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: 'Cual es el horario del curso',
+      history: [...history, { role: 'user', content: 'gracias' }, { role: 'assistant', content: 'Con gusto.' }],
+    }, { autocuratorEnabled: false })
+    assert.match(afterClarification.answer, /10:00 am a 2:00 pm/)
+    activeContent += '\n\n[CURSO]\nNombre del curso: Plasma Pen verrugas técnica avanzada\nHorario: 3:00 pm a 5:00 pm'
+    const ambiguousPartial = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: 'Más información técnica de verrugas plasma pen online', history: [],
+    }, { autocuratorEnabled: false })
+    assert.doesNotMatch(ambiguousPartial.answer, /10:00 am a 2:00 pm|3:00 pm a 5:00 pm/)
+    const ambiguous = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: 'Cual es el horario del curso', history: [
+        { role: 'assistant', content: `Ofrecemos ${courseName} y Plasma Pen verrugas técnica avanzada.` },
+      ],
+    }, { autocuratorEnabled: false })
+    assert.match(ambiguous.answer, /¿Te refieres a/)
+    assert.doesNotMatch(ambiguous.answer, /10:00 am|3:00 pm/)
+    const switched = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: 'Cual es el horario del curso',
+      history: [...history, { role: 'user', content: 'información del curso Microblading' }],
+    }, { autocuratorEnabled: false })
+    assert.doesNotMatch(switched.answer, /10:00 am a 2:00 pm/)
+    activeContent += '\n\n[CURSO]\nNombre del curso: Microblading\nDescripción: Curso sin horario.'
+    const noSchedule = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: 'Cual es el horario del curso',
+      history: [{ role: 'user', content: 'información del curso Microblading' }],
+    }, { autocuratorEnabled: false })
+    assert.doesNotMatch(noSchedule.answer, /10:00 am a 2:00 pm|3:00 pm a 5:00 pm/)
+  } finally {
+    globalThis.fetch = originalFetch
+    for (const file of [storePath, `${storePath}.tmp`]) if (fs.existsSync(file)) fs.unlinkSync(file)
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key]
+      else process.env[key] = previous[key]
+    }
+  }
+})
+
 test('the repository schedule list resolves Lipoenzimas without using the combination course', () => {
   const localContent = fs.readFileSync(path.resolve(process.cwd(), 'content', 'cursos.md'), 'utf8')
   const index = createSearchIndex({ tenantId: 'repository-schedule', documents: [{ ...document, content: localContent }] })
