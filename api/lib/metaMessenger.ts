@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { Request, Response, NextFunction } from 'express'
 import dotenv from 'dotenv'
-import { generateDbAgentAnswer, MESSENGER_MAX_TEXT, shortenForMessenger } from './dbChat.js'
+import { generateDbAgentAnswer, MESSENGER_MAX_TEXT, shortenForMessenger, splitMessengerText } from './dbChat.js'
 import { type DbAuthUser, loadDbWorkspace } from './dbWorkspace.js'
 import { type BotAllowance, checkBotAllowance } from './billing.js'
 import { createAutoEval } from './posStore.js'
@@ -695,14 +695,17 @@ async function replyToPendingMessages(tenantId: string, psid: string, generation
   const mid = unanswered[unanswered.length - 1].mid
 
   // Historial previo para el LLM, sin las respuestas bloqueadas que el cliente nunca recibió
-  const llmHistory: Array<{ role: 'user' | 'assistant'; content: string }> = chatHistory
+  const priorMessages = chatHistory
     .slice(0, lastOutIndex + 1)
     .filter((m) => !m.blockedByAutocurator)
-    .map((m) => ({
-      role: (m.direction === 'IN' ? 'user' : 'assistant') as 'user' | 'assistant',
-      content: m.content,
-    }))
-    .slice(-20)
+  const toConversationMessage = (m: MetaMessageRow): { role: 'user' | 'assistant'; content: string } => ({
+    role: m.direction === 'IN' ? 'user' : 'assistant',
+    content: m.content,
+  })
+  const llmHistory = priorMessages.slice(-20).map(toConversationMessage)
+  const topicHistory = priorMessages
+    .filter((m) => m.direction === 'IN' || m.sentToUser)
+    .map(toConversationMessage)
 
   // 5) Cargar workspace/prompt del tenant
   let prompt = ''
@@ -714,18 +717,21 @@ async function replyToPendingMessages(tenantId: string, psid: string, generation
 
   // 6) Invocar LLM (internamente ya corre el juez síncrono y devuelve autoEval)
   let answer = ''
+  let preserveFullAnswer = false
   let autoEval: any = null
   try {
     const res: any = await generateDbAgentAnswer({
       tenantId: cfg.tenantId,
       prompt,
       message: text,
-      history: llmHistory as any,
+      history: llmHistory,
+      topicHistory,
       referralContext: referralContextText(referral),
       psid,
       triggerMessageId: mid,
     }, { autocuratorEnabled: cfg.autocuratorEnabled })
     answer = typeof res === 'string' ? res : String(res?.answer || res?.text || '')
+    preserveFullAnswer = res?.preserveFullAnswer === true
     autoEval = res?.autoEval || null
   } catch (e: any) {
     console.error('[meta] LLM error', e?.message || e)
@@ -769,7 +775,7 @@ async function replyToPendingMessages(tenantId: string, psid: string, generation
 
   // Messenger rechaza textos de más de 2000 caracteres y el cliente no recibe nada:
   // una respuesta larga se resume (o se corta en una oración) antes de enviarla
-  if (!effectiveBlockedByAutocurator && answer.length > MESSENGER_MAX_TEXT) {
+  if (!effectiveBlockedByAutocurator && !preserveFullAnswer && answer.length > MESSENGER_MAX_TEXT) {
     const originalLength = answer.length
     answer = await shortenForMessenger(answer)
     console.log(`[meta] respuesta larga resumida para Messenger: ${originalLength} → ${answer.length} caracteres (PSID ${psid})`)
@@ -868,29 +874,35 @@ async function replyToPendingMessages(tenantId: string, psid: string, generation
     return
   }
 
-  const sent = await sendTextMessage(cfg.pageAccessToken, psid, answer)
-  const outMsg: MetaMessageRow = {
-    id: crypto.randomUUID(),
-    tenantId: cfg.tenantId,
-    pageId,
-    psid,
-    mid: sent.mid,
-    userFirstName: profile.first_name,
-    userLastName: profile.last_name,
-    userProfilePic: profile.profile_pic,
-    direction: 'OUT_BOT',
-    content: answer,
-    sentToUser: !sent.error,
-    createdAt: replyCreatedAt,
-    blockedByAutocurator: false,
-    autoEvalId: evalId,
-    autoEvalCategory: evalCategory,
-    sendError: sent.error,
+  const chunks = preserveFullAnswer ? splitMessengerText(answer) : [answer]
+  let anySent = false
+  for (const [index, chunk] of chunks.entries()) {
+    const sent = await sendTextMessage(cfg.pageAccessToken, psid, chunk)
+    if (!sent.error) anySent = true
+    const outMsg: MetaMessageRow = {
+      id: crypto.randomUUID(),
+      tenantId: cfg.tenantId,
+      pageId,
+      psid,
+      mid: sent.mid,
+      userFirstName: profile.first_name,
+      userLastName: profile.last_name,
+      userProfilePic: profile.profile_pic,
+      direction: 'OUT_BOT',
+      content: sent.error ? chunks.slice(index).join('') : chunk,
+      sentToUser: !sent.error,
+      createdAt: index === 0 ? replyCreatedAt : nowISO(),
+      blockedByAutocurator: false,
+      autoEvalId: evalId,
+      autoEvalCategory: evalCategory,
+      sendError: sent.error,
+    }
+    await saveMessage(cfg.tenantId, outMsg)
+    if (sent.error) break
   }
-  await saveMessage(cfg.tenantId, outMsg)
 
   // Solo una respuesta que llegó al cliente cuenta como conversación del plan
-  if (!sent.error && allowance.record) {
+  if (anySent && allowance.record) {
     await allowance.record().catch((e: unknown) => {
       console.error('[billing] no se pudo contar la conversación', { tenantId, psid, error: e instanceof Error ? e.message : e })
     })

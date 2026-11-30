@@ -62,7 +62,15 @@ test('follow-ups use the most recent named item or ad without crossing a topic c
   const product = resolveConversationTopic(index, 'cuánto cuesta el producto', productHistory)
   assert.equal(product?.kind, 'selected')
   if (product?.kind === 'selected') assert.equal(product.card.fields.name, 'Revofil.')
+  const longProduct = resolveConversationTopic(index, 'cuánto cuesta el producto', [
+    ...productHistory, ...Array.from({ length: 24 }, () => ({ role: 'user' as const, content: 'gracias' })),
+  ])
+  assert.equal(longProduct?.kind, 'selected')
+  if (longProduct?.kind === 'selected') assert.equal(longProduct.card.fields.name, 'Revofil.')
   assert.equal(resolveConversationTopic(index, 'que horario tiene el curso', productHistory), null)
+  assert.equal(resolveConversationTopic(index, 'cuánto cuesta el producto', [
+    ...productHistory, { role: 'user', content: 'información del producto desconocido' },
+  ]), null)
   assert.equal(resolveConversationTopic(index, 'horario del curso de microblading', history), null)
   assert.equal(resolveConversationTopic(index, 'que horario tiene el curso', [
     ...history, { role: 'user', content: 'tienes curso de microblading?' },
@@ -142,9 +150,14 @@ test('the agent retains course and product context and handles misspellings end 
       referralContext: 'Anuncio: ID de anuncio 123 · anuncio Curso Mesobotox',
     })
     assert.match(advertised.answer, /Mesobotox.*10:00 am a 2:00 pm/)
+    const productHistory = [
+      { role: 'user' as const, content: 'información producto Revofil' },
+      { role: 'assistant' as const, content: 'Es un producto facial.' },
+      ...Array.from({ length: 24 }, () => ({ role: 'user' as const, content: 'gracias' })),
+    ]
     const product = await generateDbAgentAnswer({
       tenantId, prompt: '', message: 'cuánto cuesta el producto',
-      history: [{ role: 'user', content: 'información producto Revofil' }, { role: 'assistant', content: 'Es un producto facial.' }],
+      history: productHistory.slice(-20), topicHistory: productHistory,
     })
     assert.match(product.answer, /\$700/)
     assert.match(requests[1], /\[TEMA ACTUAL DE LA CONVERSACIÓN\][\s\S]*Revofil/)

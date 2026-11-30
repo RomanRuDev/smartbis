@@ -1,4 +1,4 @@
-import { correctQueryTypos, findProductNameVariants, keepDocumentWords, namesKnownTopic, normalizeText, searchIndex, type IndexedBlock, type SearchIndex } from './searchIndex.js'
+import { correctQueryTypos, findProductNameVariants, isLevenshteinDistanceWithin, keepDocumentWords, namesKnownTopic, normalizeText, searchIndex, type IndexedBlock, type SearchIndex } from './searchIndex.js'
 import { getDbTenantSearchIndex } from './dbWorkspace.js'
 import { DEFAULT_TIME_ZONE, describeTimeZone, detectTimeZoneSetting, getZonedDateParts } from './timeZone.js'
 import {
@@ -21,6 +21,7 @@ type DbChatInput = {
   prompt: string
   message: string
   history: DbConversationMessage[]
+  topicHistory?: DbConversationMessage[]
   referralContext?: string
   psid?: string
   triggerMessageId?: string
@@ -173,7 +174,7 @@ ${ragDateAuthorityBlock}${treatmentsAuthorityBlock}
 
 REGLA DE ATENCIÓN AL CLIENTE: responde como una persona del equipo, de forma cálida, directa y natural. No reveles ni insinúes que eres una IA, bot, modelo o sistema.
 Si el cliente pide explícitamente un producto, responde sobre productos, sin preguntar si busca un curso o producto ni cambiar al tema anterior.
-Los datos bancarios para transferencias o depósitos provienen exclusivamente de [DATOS_BANCARIOS_PUBLICOS] del documento infogeneral activo. Nunca uses cuentas, titulares o tarjetas del prompt, otros documentos o el historial. No restrinjas esos datos por ubicación.
+Los datos bancarios para transferencias o depósitos provienen exclusivamente del infogeneral activo: usa [DATOS_BANCARIOS_PUBLICOS] para clientes en México y [DATOS_BANCARIOS_EXTRANJERO] para clientes fuera de México. Nunca sustituyas los datos extranjeros por los nacionales si falta la sección extranjera. Nunca uses cuentas, titulares o tarjetas del prompt, otros documentos o el historial.
 El giro, los servicios y los productos deben provenir de los documentos activos de este negocio. No infieras que vende productos, ofrece tratamientos o pertenece a un sector específico solo porque se mencionen en instrucciones, ejemplos o conversaciones anteriores. Si el historial o el prompt contradicen los documentos actuales sobre el negocio, prevalecen los documentos.
 Si el precio de un curso o de una modalidad del curso en los documentos es cero, di que es gratis o gratuito, sin escribir su costo numérico. Indica que es virtual, online o en línea solo si los documentos lo dicen. Si otra modalidad tiene precio distinto, no la presentes como gratuita y conserva su precio cuando sea relevante. No apliques esta regla a productos.
 El nombre del negocio, su WhatsApp, su teléfono y su zona horaria son los del bloque [Datos del negocio] de la información disponible; nunca uses otro nombre ni número. Si un horario documentado especifica su zona horaria, conserva esa zona; de lo contrario, usa la del bloque [Datos del negocio] cuando pregunten por ella.
@@ -438,7 +439,7 @@ Cuando [MODALIDADES SIN CURSOS] o [DISPONIBILIDAD DEL CURSO] indique que una mod
 Si se pregunta por el horario o por información general de un curso específico y hay [HORARIO DEL CURSO PREGUNTADO], es error omitirlo o cambiarlo, aunque la respuesta incluya otros datos correctos.
 Si hay [ALTERNATIVA DEL MISMO CURSO], es error omitir la alternativa vigente al responder que la modalidad solicitada no tiene fecha.
 
-REGLA DE FUENTE AUTORIZADA PARA PAGOS: los datos bancarios solo pueden proceder de [DATOS_BANCARIOS_PUBLICOS] del infogeneral activo, nunca del prompt ni del historial. Las reglas del prompt pueden autorizar otros métodos y enlaces de pago.
+REGLA DE FUENTE AUTORIZADA PARA PAGOS: los datos bancarios nacionales solo pueden proceder de [DATOS_BANCARIOS_PUBLICOS] y los datos para pagos internacionales solo de [DATOS_BANCARIOS_EXTRANJERO], ambos del infogeneral activo; nunca del prompt ni del historial. Si no existe la sección que corresponde a la ubicación, no reveles la cuenta de la otra sección: indica que un asesor debe confirmar los datos. Las reglas del prompt pueden autorizar otros métodos y enlaces de pago.
 
 INSTRUCCIONES DE SALIDA (OBLIGATORIO, SIN TEXTO EXTRA):
 Responde ÚNICAMENTE con un bloque JSON que tenga esta estructura y NADA MÁS:
@@ -698,35 +699,49 @@ export function isPaymentConversation(userMessage: string, history: DbConversati
   )
 }
 
-type BankingSource = { document: SearchIndex['documents'][number]; content: string }
+type BankingSource = {
+  document: SearchIndex['documents'][number]
+  content: string
+  section: 'DATOS_BANCARIOS_PUBLICOS' | 'DATOS_BANCARIOS_EXTRANJERO'
+}
 
-export function findBankingSource(index: SearchIndex): BankingSource | null {
+export function findBankingSource(
+  index: SearchIndex,
+  section: BankingSource['section'] = 'DATOS_BANCARIOS_PUBLICOS',
+): BankingSource | null {
   const documents = index.documents.filter((document) =>
     document.isActive && /^infogeneral(?:\.md)?$/i.test(document.title.trim()),
   )
   if (documents.length !== 1) return null
 
   const content = documents[0].content.replace(/\r\n?/g, '\n')
-  const sections = Array.from(content.matchAll(/^\s*\[DATOS_BANCARIOS_PUBLICOS\][ \t]*$/gim))
+  const marker = `[${section}]`
+  const sections = content.split('\n').filter((line) => line.trim() === marker)
   if (sections.length !== 1) return null
-  const start = sections[0].index! + sections[0][0].length
+  const start = content.indexOf(marker) + marker.length
   const remainder = content.slice(start)
   const nextHeading = remainder.search(/^[ \t]*\[[^\]\r\n]+\][ \t]*$/m)
   const body = (nextHeading < 0 ? remainder : remainder.slice(0, nextHeading)).trim()
-  const hasAccount = body.split('\n').some((line) =>
-    /\b(?:clabe|cuenta|tarjeta|n[uú]mero|numero|referencia)\b/i.test(line) &&
-    (line.match(/\d/g)?.length || 0) >= 8,
-  )
-  return hasAccount ? { document: documents[0], content: body } : null
+  const hasAccount = body.split('\n').some((line) => {
+    if (!/\b(?:clabe|cuenta|tarjeta|n[uú]mero|numero|referencia|iban|swift|bic|routing|account|bank)\b/i.test(line)) return false
+    const digits = line.match(/\d/g)?.length || 0
+    const accountIdentifier = line.match(/[a-z0-9][a-z0-9 -]{7,}[a-z0-9]/i)?.[0]
+    return digits >= 8 || Boolean(accountIdentifier && accountIdentifier.replace(/[\s-]/g, '').length >= 8)
+  })
+  return hasAccount ? { document: documents[0], content: body, section } : null
+}
+
+function normalizePaymentQuestion(message: string): string {
+  return normalizeText(message).replace(/\bpargar(lo|la)?\b/g, 'pagar$1')
 }
 
 export function isBankingQuestion(message: string, history: DbConversationMessage[]): boolean {
-  const text = normalizeText(message)
+  const text = normalizePaymentQuestion(message).replace(/\bque cuenta (?:ese|este|el|un) (?:curso|taller|clase|capacitacion)\b/g, '').trim()
   const banking = /\b(?:clabe|spei|bancari[oa]s?|transferencia|transferir|transferencias|deposito|depositar|depositos|oxxo|cuenta|cuentas|iban|swift)\b/
   const request = /\b(?:como|donde|adonde|cual|cuales|que|datos|numero|nombre|titular|pasame|enviame|darme|compart|quiero|necesito|puedo|puede|pagar|pago|paga|aceptan|hacen|tienen)\b/
   if (/\b(?:ya pague|ya hice|comprobante|ya transferi|ya deposite)\b/.test(text) && !request.test(text)) return false
   if (banking.test(text) && (request.test(text) || text.split(' ').length <= 4)) return true
-  if (/\b(?:donde|adonde|a donde|como)\s+(?:puedo\s+|debo\s+|se\s+)?(?:pagar|pago|paga)\b/.test(text)) return true
+  if (/\b(?:donde|adonde|a donde|como)\s+(?:puedo\s+|debo\s+|se\s+)?(?:pagar(?:lo|la)?|pago|paga)\b/.test(text)) return true
   const lastAssistant = [...history].reverse().find((item) => item.role === 'assistant')
   return Boolean(lastAssistant && banking.test(normalizeText(lastAssistant.content)) &&
     /\b(?:titular|nombre|clabe|numero|cuenta|banco|cual|cuales|datos)\b/.test(text) &&
@@ -748,16 +763,26 @@ export function containsBankingDetails(answer: string): boolean {
 
 const SALUBEL_TENANT_ID = '988d43bb-2d2c-4f07-a731-a0a02c9a3060'
 
-function bankingReply(source: BankingSource | null, tenantId: string): string {
+function officialWhatsapp(index: SearchIndex): string {
+  const documents = index.documents.filter((document) =>
+    document.isActive && /^infogeneral(?:\.md)?$/i.test(document.title.trim()))
+  if (documents.length !== 1) return ''
+  const content = documents[0].content
+  const matches = [...content.matchAll(/(?:^[ \t]*\[WHATSAPP(?:_OFICIAL)?\][ \t]*(?:\r?\n[ \t]*)?|^[ \t]*whatsapp(?:[ \t]+oficial)?[ \t]*:[ \t]*)(\+?\d[\d ()-]{6,}\d)/gim)]
+  const numbers = [...new Set(matches.map((match) => match[1].trim()))]
+  return numbers.length === 1 ? numbers[0] : ''
+}
+
+function bankingReply(source: BankingSource | null, tenantId: string, whatsapp = ''): string {
   return source
-    ? `Estos son los datos para transferencia o depósito:\n\n${source.content}${tenantId === SALUBEL_TENANT_ID ? '\n\nUna vez realizado el pago, envía el comprobante (captura o foto) por WhatsApp al número oficial +52 1 662 335 8779. Un asesor te confirmará los siguientes pasos. También puedes llamar al (662) 212-0623. ¡Gracias!' : ''}`
+    ? `${source.section === 'DATOS_BANCARIOS_EXTRANJERO' ? 'Estos son los datos bancarios para pagos desde fuera de México:' : 'Estos son los datos para transferencia o depósito:'}\n\n${source.content}${tenantId === SALUBEL_TENANT_ID ? `\n\nUna vez realizado el pago, envía el comprobante (captura o foto) por WhatsApp${whatsapp ? ` al ${whatsapp}` : ' del negocio'}. Un asesor te confirmará los siguientes pasos. También puedes llamar al (662) 212-0623. ¡Gracias!` : ''}`
     : 'Por el momento no contamos con datos bancarios disponibles. Un asesor puede ayudarte a confirmarlos.'
 }
 
 export function paymentLocation(message: string, history: DbConversationMessage[]): 'mexico' | 'international' | 'unknown' {
   const recent = [...history.slice(-12).filter((item) => item.role === 'user'), { role: 'user' as const, content: message }]
   const mexico = /\b(?:mexico|tijuana|baja california|hermosillo|sonora|cdmx|guadalajara|monterrey|puebla|mexicali|culiacan|mazatlan|nogales|obregon|merida|cancun|queretaro|leon|toluca|chihuahua|juarez|veracruz|acapulco|cuernavaca|saltillo|tampico|morelia|san luis potosi|aguascalientes|zacatecas|durango|villahermosa|oaxaca|tuxtla|campeche|chetumal|pachuca|colima|tepic|la paz|tlaxcala)\b/
-  const international = /\b(?:usa|eeuu|estados unidos|united states|canada|espana|argentina|chile|colombia|peru|fuera de mexico|otro pais)\b/
+  const international = /\b(?:usa|eeuu|estados unidos|united states|canada|espana|argentina|chile|colombia|peru|brasil|brazil|uruguay|paraguay|bolivia|ecuador|venezuela|costa rica|panama|guatemala|honduras|el salvador|nicaragua|republica dominicana|puerto rico|cuba|haiti|jamaica|belice|guyana|surinam|francia|france|alemania|germany|italia|italy|reino unido|united kingdom|inglaterra|escocia|irlanda|ireland|portugal|suiza|switzerland|belgica|belgium|paises bajos|netherlands|holanda|australia|nueva zelanda|new zealand|japon|japan|china|india|corea del sur|south korea|singapur|singapore|emiratos arabes unidos|dubai|israel|turquia|turkey|suecia|sweden|noruega|norway|dinamarca|denmark|fuera de mexico|fuera del pais|en el extranjero|internacional|otro pais)\b/
   for (const item of recent.reverse()) {
     const text = normalizeText(item.content)
     const locationStatement = /\b(?:soy de|vivo en|estoy en|escribo desde|desde|fuera de|otro pais)\b/.test(text)
@@ -776,13 +801,13 @@ export function paymentLocation(message: string, history: DbConversationMessage[
 }
 
 export function isPaymentOptionsRequest(message: string, history: DbConversationMessage[]): boolean {
-  const text = normalizeText(message)
+  const text = normalizePaymentQuestion(message)
   if (/\b(?:ya pague|ya hice (?:el |la |mi )?(?:pago|deposito|transferencia)|ya transferi|ya deposite|envio el comprobante)\b/.test(text)) return false
   if (/\b(?:cuanto (?:tarda|demora|cuesta)|cuando (?:llega|se refleja)|recibieron|recibiste|confirmar(?:on)?)\b/.test(text)) return false
   if (/\b(?:metodos? de pago|formas? de pago|opciones? de pago|datos de pago|datos bancarios|transferencia|transferir|deposito|depositar|clabe|spei|stripe|paypal)\b/.test(text)) return true
   if (isBankingQuestion(message, history)) return true
   if (/\b(?:puedo|puede|aceptan|tienen)\b/.test(text) && /\b(?:pagar|pago|tarjeta|efectivo)\b/.test(text)) return true
-  if (/\b(?:como|donde|adonde)\s+(?:puedo\s+|debo\s+|se\s+)?(?:pagar|pago|paga)\b/.test(text)) return true
+  if (/\b(?:como|donde|adonde)\s+(?:puedo\s+|debo\s+|se\s+)?(?:pagar(?:lo|la)?|pago|paga)\b/.test(text)) return true
   const lastAssistant = [...history].reverse().find((item) => item.role === 'assistant')
   return Boolean(lastAssistant &&
     /(?:desde\s+qu[eé]\s+(?:ciudad|pa[ií]s)|ciudad\s+o\s+pa[ií]s|de\s+qu[eé]\s+(?:ciudad|pa[ií]s))/i.test(lastAssistant.content) &&
@@ -828,19 +853,32 @@ export function findStripeOptions(index: SearchIndex, prompt: string): StripeOpt
   return stripeOptionsWithSources(index, prompt).options
 }
 
-function salubelPaymentReply(location: ReturnType<typeof paymentLocation>, source: BankingSource | null, stripe: StripeOption[], courseOnly: boolean, onlineCourse: boolean): string {
+function salubelPaymentReply(
+  location: ReturnType<typeof paymentLocation>,
+  domesticSource: BankingSource | null,
+  foreignSource: BankingSource | null,
+  stripe: StripeOption[],
+  courseOnly: boolean,
+  onlineCourse: boolean,
+  whatsapp: string,
+): string {
   const parts: string[] = []
   if (location !== 'international') {
-    parts.push(source
-      ? `Para pagos dentro de México por transferencia o depósito:\n\n${source.content}`
+    parts.push(domesticSource
+      ? `Para pagos dentro de México por transferencia o depósito:\n\n${domesticSource.content}`
       : 'Para pagos dentro de México, un asesor puede confirmar los datos bancarios.')
   }
   if (location !== 'mexico') {
-    parts.push(courseOnly && stripe.length
-      ? `Para pagos desde fuera de México, estos enlaces de Stripe son para cursos online según su precio:\n${stripe.map((option) => `$${option.price} MXN: ${option.url}`).join('\n')}\nConfirma con un asesor cuál corresponde a tu curso antes de pagar.`
-      : 'Para pagos desde fuera de México, consulta a un asesor por el enlace de pago correspondiente.')
+    parts.push(foreignSource
+      ? `Datos bancarios para pagos desde fuera de México:\n\n${foreignSource.content}`
+      : 'Para pagos desde fuera de México, un asesor puede confirmar los datos bancarios.')
+    if (courseOnly && stripe.length) {
+      parts.push(`Enlaces de Stripe para cursos online según su precio:\n${stripe.map((option) => `$${option.price} MXN: ${option.url}`).join('\n')}\nConfirma con un asesor cuál corresponde a tu curso antes de pagar.`)
+    } else if (!foreignSource) {
+      parts.push('Consulta a un asesor por el enlace de pago correspondiente.')
+    }
   }
-  parts.push(`Una vez realizado el pago, envía el comprobante (captura o foto) por WhatsApp al número oficial +52 1 662 335 8779. ${onlineCourse ? 'Allí te confirmaremos la inscripción y te proporcionaremos los datos de acceso al curso (enlace de la plataforma online y cualquier información adicional).' : 'Un asesor te confirmará los siguientes pasos.'} También puedes llamar al (662) 212-0623 si prefieres confirmar por teléfono. ¡Gracias!`)
+  parts.push(`Una vez realizado el pago, envía el comprobante (captura o foto) por WhatsApp${whatsapp ? ` al ${whatsapp}` : ' del negocio'}. ${onlineCourse ? 'Allí te confirmaremos la inscripción y te proporcionaremos los datos de acceso al curso (enlace de la plataforma online y cualquier información adicional).' : 'Un asesor te confirmará los siguientes pasos.'} También puedes llamar al (662) 212-0623 si prefieres confirmar por teléfono. ¡Gracias!`)
   return parts.join('\n\n')
 }
 
@@ -1073,7 +1111,7 @@ export function buildDbDocumentsContextBlock(index: SearchIndex, query = '', inc
     ? `[CURSO MÁS PRÓXIMO]\nPara esta consulta general prioriza la ficha y los detalles de ${eligibleDates[0].courseName}, que tiene la fecha vigente más próxima. Menciona los demás cursos coincidentes con fecha y modalidad según [FECHAS DEL CURSO PREGUNTADO], sin transferirles datos de otra ficha. No presentes cursos sin fecha como disponibles.`
     : ''
   const askedDatesBlock = buildAskedCourseDatesBlock(askedCourseDates, cardNames)
-  const asksCourseInfo = /\b(?:informacion|informes|info|detalles?|ficha)\b/.test(normalizeText(query))
+  const asksCourseInfo = /\b(?:informacion|informes|info|detalles?|ficha|saber sobre|cuentame (?:del|sobre el) curso)\b/.test(normalizeText(query))
   const askedSchedule = findAskedCourseSchedule(index.blocks, query, asksCourseInfo)
   const askedScheduleBlock = askedSchedule
     ? `[HORARIO DEL CURSO PREGUNTADO]\nEl horario documentado de ${askedSchedule.card.fields.name} es: ${askedSchedule.schedule}\nSi el cliente pregunta por el horario o pide información general del curso, incluye este dato. No lo atribuyas a otra modalidad ni agregues una zona horaria que no esté documentada.`
@@ -1905,6 +1943,21 @@ async function rewriteFollowUpQuestion(args: {
 // margin covers emojis and characters Meta may count differently.
 export const MESSENGER_MAX_TEXT = 1900
 
+export function splitMessengerText(text: string, max = MESSENGER_MAX_TEXT): string[] {
+  if (!Number.isInteger(max) || max < 2) throw new RangeError('El tamaño máximo del mensaje debe ser de al menos 2 caracteres.')
+  const chunks: string[] = []
+  let remaining = text
+  while (remaining.length > max) {
+    let end = remaining.lastIndexOf('\n', max - 1) + 1
+    if (end < max / 2) end = max
+    if (end < remaining.length && /[\uD800-\uDBFF]/.test(remaining[end - 1]) && /[\uDC00-\uDFFF]/.test(remaining[end])) end--
+    chunks.push(remaining.slice(0, end))
+    remaining = remaining.slice(end)
+  }
+  if (remaining) chunks.push(remaining)
+  return chunks
+}
+
 const SHORTEN_FOR_MESSENGER_PROMPT = `Resume la respuesta de un asesor para enviarla por Messenger, que solo admite mensajes cortos.
 Reglas:
 - Máximo 1500 caracteres en total.
@@ -2101,10 +2154,16 @@ function isContextualDetailQuestion(index: SearchIndex, message: string) {
     'curso', 'cursos', 'clase', 'producto', 'productos', 'horario', 'horarios', 'precio', 'precios',
     'costo', 'cuesta', 'cuanto', 'fecha', 'fechas', 'cuando', 'incluye', 'contenido', 'descripcion',
     'informacion', 'informes', 'info', 'detalle', 'detalles', 'ficha', 'mas',
-    'temario', 'temas', 'trata', 'dura', 'duracion', 'disponible', 'existencia', 'stock',
+    'temario', 'tema', 'temas', 'trata', 'dura', 'duracion', 'disponible', 'existencia', 'stock',
+    'brinda', 'brindan', 'ofrece', 'ofrecen', 'aborda', 'cubren', 'lleva',
     'online', 'linea', 'presencial', 'virtual', 'modalidad', 'hay', 'si', 'todavia', 'disponibilidad',
   ])
   return words.every((word) => generic.has(word))
+}
+
+function mentionsNewCatalogTopic(index: SearchIndex, message: string): boolean {
+  return !isContextualDetailQuestion(index, message) &&
+    /\b(?:curso|producto)\s+(?:(?:de|del)\s+)?(?!online\b|presencial\b|en\b|que\b|tiene\b|me\b|es\b|por\b|y\b)[a-z0-9]{3,}/.test(normalizeText(message))
 }
 
 export function resolveConversationTopic(index: SearchIndex, message: string, history: DbConversationMessage[], referralContext = ''): ContextTopic | null {
@@ -2112,13 +2171,12 @@ export function resolveConversationTopic(index: SearchIndex, message: string, hi
   const section = namedCatalogSection(correctQueryTypos(index, message))
   const classify = (cards: IndexedBlock[]): ContextTopic | null =>
     cards.length === 1 ? { kind: 'selected', card: cards[0] } : cards.length > 1 ? { kind: 'clarify', cards } : null
-  const recent = (history || []).slice(-20)
+  const recent = history || []
   for (const item of [...recent].reverse()) {
     if (item.role !== 'user') continue
     const matches = namedCatalogCards(index, item.content, namedCatalogSection(correctQueryTypos(index, item.content)))
     if (matches.length) return classify(section ? matches.filter((card) => card.document.section === section) : matches)
-    if (/\b(?:curso|producto)\s+(?:de|del)\s+\S+/i.test(normalizeText(item.content)) &&
-      !isContextualDetailQuestion(index, item.content)) return null
+    if (mentionsNewCatalogTopic(index, item.content)) return null
   }
   const adKind = /\b(?:anuncio|referencia)\s+(curso|producto)\b/i.exec(referralContext)?.[1]
   const adSection = adKind ? namedCatalogSection(adKind) : namedCatalogSection(adSearchText(referralContext))
@@ -2128,9 +2186,121 @@ export function resolveConversationTopic(index: SearchIndex, message: string, hi
   return lastAssistant ? classify(namedCatalogCards(index, lastAssistant.content, section)) : null
 }
 
+function resolvePricePaymentTopic(index: SearchIndex, message: string, history: DbConversationMessage[], referralContext: string): ContextTopic | null {
+  const section = namedCatalogSection(message)
+  const classify = (cards: IndexedBlock[]): ContextTopic | null =>
+    cards.length === 1 ? { kind: 'selected', card: cards[0] } : cards.length > 1 ? { kind: 'clarify', cards } : null
+  const current = namedCatalogCards(index, message, section)
+  if (current.length) return classify(current)
+  if (mentionsNewCatalogTopic(index, message)) return null
+  for (const item of [...history].reverse()) {
+    const matches = namedCatalogCards(index, item.content, item.role === 'user' ? namedCatalogSection(item.content) : section)
+    if (matches.length) return classify(section ? matches.filter((card) => card.document.section === section) : matches)
+    if (item.role === 'user' && mentionsNewCatalogTopic(index, item.content)) return null
+  }
+  return classify(namedCatalogCards(index, adSearchText(referralContext), section))
+}
+
 type CourseDetailsFollowUp =
   | { kind: 'selected'; card: IndexedBlock }
   | { kind: 'clarify'; names: string[] }
+
+type CourseSyllabus = { block: IndexedBlock; name: string; topics: string }
+type SyllabusResolution = { syllabus: CourseSyllabus | null; ambiguousNames: string[]; duplicate: boolean }
+
+function listCourseSyllabuses(index: SearchIndex): CourseSyllabus[] {
+  return index.blocks.flatMap((block) => {
+    if (!block.document.isActive || block.document.section !== 'cursos') return []
+    const lines = block.body.replace(/\r\n?/g, '\n').split('\n')
+    const heading = lines.findIndex((line) => /^\s*\[temario\]\s*$/i.test(line))
+    if (heading < 0) return []
+    const carriedName = lines.slice(0, heading).map((line) => line.trim()).filter(Boolean).at(-1) || ''
+    const first = lines.slice(heading + 1).findIndex((line) => line.trim())
+    if (first < 0) return []
+    const firstIndex = heading + 1 + first
+    const firstLine = lines[firstIndex].trim()
+    const taggedName = /^\[curso\]\s+(.+)$/i.exec(firstLine)?.[1]?.trim() || ''
+    const inlineName = /^temario(?:\s*:\s*|\s+)(.+)$/i.exec(firstLine)?.[1]?.trim() || ''
+    const name = taggedName || carriedName || inlineName
+    if (!name) return []
+    let start = firstIndex + (taggedName || /^temario(?:\s|:|$)/i.test(firstLine) ? 1 : 0)
+    if (taggedName) {
+      while (start < lines.length && !lines[start].trim()) start++
+      if (/^\s*\[temario_del_curso\]\s*$/i.test(lines[start] || '')) start++
+    }
+    const topics = lines.slice(start).join('\n').trim()
+    return topics ? [{ block, name, topics }] : []
+  })
+}
+
+function classifySyllabuses(matches: CourseSyllabus[]): SyllabusResolution {
+  return {
+    syllabus: matches.length === 1 ? matches[0] : null,
+    ambiguousNames: matches.length > 1 ? [...new Set(matches.map((candidate) => candidate.name))] : [],
+    duplicate: matches.length > 1 && new Set(matches.map((candidate) => normalizeText(candidate.name))).size === 1,
+  }
+}
+
+function resolveExplicitCourseSyllabus(index: SearchIndex, message: string): SyllabusResolution {
+  const query = correctQueryTypos(index, message)
+  const match = /^(?:(?:hola|buenas|por favor)\s+)*(?:(?:cual es|me (?:puedes|podrias) (?:dar|enviar|compartir)|quiero|quisiera|dame|enviame)\s+)?(?:el\s+)?temario\s+(?:(?:de|del|sobre)\s+)?(?:(?:el\s+)?curso\s+(?:de\s+)?)?(.+?)(?:\s+por favor)?$/.exec(query)
+  if (!match) return classifySyllabuses([])
+  const requestedName = match[1]
+  const ignored = new Set(['de', 'del', 'la', 'el', 'los', 'las', 'y', 'con', 'para', 'en', 'un', 'una'])
+  const relevant = requestedName.split(' ').filter((word) => !ignored.has(word))
+  const candidates = listCourseSyllabuses(index).filter(({ name }) => {
+    const nameWords = normalizeText(name).split(' ')
+    let position = 0
+    let corrections = 0
+    for (const word of relevant) {
+      const found = nameWords.findIndex((candidate, i) => i >= position && (candidate === word ||
+        (candidate.length >= 5 && word.length >= 5 && isLevenshteinDistanceWithin(candidate, word, 1))))
+      if (found < 0) return false
+      if (nameWords[found] !== word) corrections++
+      position = found + 1
+    }
+    return relevant.length > 0 && corrections <= 1 && (relevant.length > 1 || relevant[0].length >= 5)
+  })
+  const exact = candidates.filter((candidate) => normalizeText(candidate.name) === requestedName)
+  return classifySyllabuses(exact.length ? exact : candidates)
+}
+
+function isSyllabusFollowUp(message: string): boolean {
+  const questions = message.split(/\r?\n/).map(normalizeText).filter(Boolean)
+  const syllabusQuestion = /^(?:y\s+)?(?:cual es |cual tiene |cuales son |que |me (?:puedes |podrias )?(?:dar |enviar |compartir) )?(?:(?:el|su|los) )?(?:temario|temas?)(?: (?:tiene|tienen|lleva|incluye|brinda|brindan|ofrece|ofrecen|aborda|cubre|cubren))?(?: (?:el curso|ese curso|este curso|de ese curso|del curso|de este curso))?(?: por favor)?$/
+  return questions.length > 0 && questions.every((question) => syllabusQuestion.test(question))
+}
+
+function resolveFollowUpSyllabus(index: SearchIndex, message: string, history: DbConversationMessage[], context: ContextTopic | null): SyllabusResolution {
+  if (!isSyllabusFollowUp(message)) return classifySyllabuses([])
+  const syllabuses = listCourseSyllabuses(index)
+  for (const item of [...history].reverse()) {
+    const text = ` ${normalizeText(item.content)} `
+    if (!text.trim()) continue
+    if (item.role === 'user' && isContextualDetailQuestion(index, item.content)) continue
+    if (item.role === 'assistant' && /^(?:de qu[eé] curso|¿de qu[eé] curso|qu[eé] curso|¿qu[eé] curso)/i.test(item.content.trim())) continue
+    const cards = namedCatalogCards(index, item.content, item.role === 'user' ? namedCatalogSection(item.content) : undefined)
+    if (item.role === 'user' && cards.some((card) => card.document.section === 'productos')) return classifySyllabuses([])
+    const matching = syllabuses.filter(({ name }) => text.includes(` ${normalizeText(name)} `))
+    if (matching.length) return classifySyllabuses(matching.filter(({ name }) =>
+      !matching.some((other) => other.name !== name &&
+        ` ${normalizeText(other.name)} `.includes(` ${normalizeText(name)} `))))
+    if (cards.length === 1 && cards[0].document.section === 'cursos') {
+      return resolveExplicitCourseSyllabus(index, `temario de ${cards[0].fields.name}`)
+    }
+    if (cards.length > 1 || (cards.length === 1 && cards[0].document.section === 'productos')) return classifySyllabuses([])
+    if (item.role === 'user' && mentionsNewCatalogTopic(index, item.content)) {
+      return classifySyllabuses([])
+    }
+  }
+  return context?.kind === 'selected' && context.card.document.section === 'cursos'
+    ? resolveExplicitCourseSyllabus(index, `temario de ${context.card.fields.name}`)
+    : classifySyllabuses([])
+}
+
+export function findExplicitCourseSyllabus(index: SearchIndex, message: string): CourseSyllabus | null {
+  return resolveExplicitCourseSyllabus(index, message).syllabus
+}
 
 // Only resolve an explicitly referential question; a newly named course remains
 // an independent search instead of inheriting the last topic.
@@ -2278,10 +2448,62 @@ function buildPaymentFlowGuard(userMessage: string, history: DbConversationMessa
 
   return `\n\n=== CONTROL DETERMINISTA DEL FLUJO DE PAGOS ===
 La conversación ya está dentro del flujo de inscripción o compra. No respondas con frases de falta de información, no derives al contacto por no encontrar un bloque de documentos y no reinicies la conversación preguntando si busca cursos o productos.
-Entrega los métodos de pago y enlaces indicados por el negocio. Los datos bancarios solo pueden proceder de [DATOS_BANCARIOS_PUBLICOS] del infogeneral activo, sin restricciones por ubicación. No uses cuentas ni titulares del prompt, historial u otros documentos.
+Entrega los métodos de pago y enlaces indicados por el negocio. Para una ubicación en México, los datos bancarios solo pueden proceder de [DATOS_BANCARIOS_PUBLICOS] del infogeneral activo. Para una ubicación fuera de México, solo pueden proceder de [DATOS_BANCARIOS_EXTRANJERO]. Si falta la sección de la ubicación, no uses la otra sección: indica que un asesor debe confirmar los datos. No uses cuentas ni titulares del prompt, historial u otros documentos.
 Nunca inventes cuentas, precios ni enlaces. Si el negocio indica cómo enviar el comprobante, cierra pidiéndolo por ese medio con los datos que solicite.
 Cuando el cliente ya envió su comprobante y faltan sus datos, solicita siempre nombre completo, correo electrónico y número de teléfono con WhatsApp (los tres, solo los que falten).
 === FIN CONTROL DETERMINISTA DEL FLUJO DE PAGOS ===`
+}
+
+function findRecordingFaq(index: SearchIndex, message: string, history: DbConversationMessage[], context: ContextTopic | null): IndexedBlock | null {
+  const text = normalizeText(message)
+  if (/\b(?:temario|producto)\b/.test(text) ||
+      (context?.kind === 'selected' && context.card.document.section === 'productos')) return null
+  const recorded = /\b(?:grabad[oa]s?|grabaciones?|pre ?grabad[oa]s?)\b/.test(text)
+  const missed = /\b(?:no puedo|no podre|no voy a poder|no entra|no entrar|me pierdo|me perdere|pierda|perder|perdi|se me complica|ya paso|ya fue|no esta programad[oa]|no hay fecha)\b/.test(text) &&
+    /\b(?:ver|verlo|asistir|conectar|conectarme|entrar|verlos|sesion|sesiones|dias?|clases?|curso|fecha|horario|completo|todo)\b/.test(text)
+  if (!recorded && !missed) return null
+  const latestCatalogMention = [...history].reverse().find((item) =>
+    item.role === 'user' && /\b(?:curso|cursos|clase|clases|producto|productos)\b/.test(normalizeText(item.content)))
+  if (!/\b(?:curso|cursos|clase|clases)\b/.test(text) &&
+      latestCatalogMention && /\bproductos?\b/.test(normalizeText(latestCatalogMention.content))) return null
+  const courseContext = /\b(?:curso|cursos|clase|clases|sesion|sesiones)\b/.test(text) ||
+    (context?.kind === 'selected' && context.card.document.section === 'cursos') ||
+    [...history].reverse().some((item) => item.role === 'user' && /\b(?:curso|cursos|clase|clases)\b/.test(normalizeText(item.content)))
+  if (!courseContext) return null
+  const past = /\b(?:ya paso|ya fue|no esta programad[oa]|no hay fecha|fecha pasada|pre ?grabad[oa]s?)\b/.test(text)
+  const candidates = index.blocks.filter((block) => {
+    if (!block.document.isActive || !/^faqs?\.md$/i.test(block.document.title.trim()) || !/^\s*\[FAQ\]/i.test(block.body)) return false
+    const question = /^\s*Pregunta\s*:\s*(.+)$/im.exec(block.body)?.[1] || ''
+    const answer = /^\s*Respuesta\s*:\s*([\s\S]+)/im.exec(block.body)?.[1] || ''
+    const q = normalizeText(question)
+    if (!answer || !/\b(?:grabad[oa]s?|grabaciones?)\b/.test(normalizeText(answer))) return false
+    return past
+      ? /\b(?:fecha|programad[oa])\b/.test(q) && /\b(?:paso|programad[oa])\b/.test(q)
+      : /\b(?:curso|cursos)\b/.test(q) && /\b(?:grabad[oa]s?|grabaciones?)\b/.test(q)
+  })
+  return candidates.length === 1 ? candidates[0] : null
+}
+
+function asksAboutCourseExperience(index: SearchIndex, message: string, history: DbConversationMessage[]): boolean {
+  const text = normalizeText(message)
+  const experience = /\b(?:experiencia|conocimientos?|estudios?|principiantes?|principio|cero)\b/.test(text) ||
+    /\b(?:no se nada|no conozco nada)\b/.test(text)
+  const beginner = /\b(?:sin|ningun|ninguna|nada|nunca|cero|principiantes?|requier[eo]|requieren|necesit[oa]|necesario|debo|debes?|hay que|tengo que|es obligatorio|piden|pide|de principio)\b/.test(text) ||
+    /\bno\s+(?:se|tengo|cuento|tiene|tenemos|necesito|requiere|requieren)\b/.test(text)
+  if (!experience || !beginner || /\b(?:productos?|aplicar|ejercer|pacientes?)\b/.test(text) ||
+      (/\btratamientos?\b/.test(text) && !/\bcursos?\b/.test(text))) return false
+  const section = namedCatalogSection(text)
+  if (section) return section === 'cursos'
+  const cards = namedCatalogCards(index, message)
+  if (cards.length) return cards.every((card) => card.document.section === 'cursos')
+  for (const item of [...history].reverse()) {
+    if (item.role !== 'user') continue
+    const mentionedSection = namedCatalogSection(item.content)
+    if (mentionedSection) return mentionedSection === 'cursos'
+    const mentionedCards = namedCatalogCards(index, item.content)
+    if (mentionedCards.length) return mentionedCards.every((card) => card.document.section === 'cursos')
+  }
+  return false
 }
 
 export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerOpts = {}) {
@@ -2296,26 +2518,66 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
   }
 
   const index = await getDbTenantSearchIndex(input.tenantId)
-  const bankingSource = findBankingSource(index)
+  const requestedPaymentLocation = paymentLocation(input.message, input.history || [])
+  const domesticBankingSource = findBankingSource(index, 'DATOS_BANCARIOS_PUBLICOS')
+  const foreignBankingSource = findBankingSource(index, 'DATOS_BANCARIOS_EXTRANJERO')
+  const bankingSource = requestedPaymentLocation === 'international' ? foreignBankingSource : domesticBankingSource
+  const whatsapp = officialWhatsapp(index)
   const bankingQuestion = isBankingQuestion(input.message, input.history || [])
   const includePayment = isPaymentConversation(input.message, input.history || [])
   const salubelPaymentRequested = input.tenantId === SALUBEL_TENANT_ID && isPaymentOptionsRequest(input.message, input.history || [])
   const correctedMessage = correctQueryTypos(index, input.message)
+  const topicHistory = input.topicHistory || input.history || []
+  const asksPrice = /\b(?:precio|precios|costo|cuesta|cuanto vale|cuanto cuesta|valor)\b/.test(normalizeText(input.message))
+  const combinedPricePayment = asksPrice && (bankingQuestion || salubelPaymentRequested)
+  const contextTopic = combinedPricePayment
+    ? resolvePricePaymentTopic(index, input.message, topicHistory, input.referralContext || '')
+    : resolveConversationTopic(index, input.message, topicHistory, input.referralContext || '')
+  const beginnerQuestion = input.tenantId === SALUBEL_TENANT_ID && asksAboutCourseExperience(index, input.message, topicHistory)
+  const beginnerReply = beginnerQuestion
+    ? 'Sí, puedes tomar los cursos aunque no tengas conocimientos ni experiencia previa. Están abiertos también a principiantes.'
+    : ''
+  const beginnerOnly = beginnerQuestion && !/\b(?:precio|precios|costo|cuesta|pago|pagar|deposito|transferencia|fecha|fechas|horario|horarios|duracion|temario|temas|incluye|requisitos?|grabado|grabada|grabados|grabadas)\b/.test(normalizeText(input.message))
+  const explicitSyllabus = resolveExplicitCourseSyllabus(index, input.message)
+  const syllabusResolution = explicitSyllabus.syllabus || explicitSyllabus.ambiguousNames.length
+    ? explicitSyllabus
+    : resolveFollowUpSyllabus(index, input.message, topicHistory, contextTopic)
+  const syllabus = syllabusResolution.syllabus
+  const noPriorTopic = topicHistory.every((item) =>
+    isContextualDetailQuestion(index, item.content) ||
+    /^(?:hola|buenas|buenos dias|buenas tardes|buenas noches|gracias|muchas gracias|de nada)$/.test(normalizeText(item.content)) ||
+    (item.role === 'assistant' && /^de que curso te gustaria conocer los temas o la descripcion$/.test(normalizeText(item.content))))
+  const syllabusClarification = syllabusResolution.duplicate
+    ? 'Hay más de un temario con ese nombre. Un asesor puede ayudarte a confirmar cuál corresponde.'
+    : syllabusResolution.ambiguousNames.length
+    ? `Hay varios temarios que coinciden: ${syllabusResolution.ambiguousNames.join('; ')}. ¿De cuál curso quieres el temario?`
+    : isSyllabusFollowUp(input.message) && !syllabus && noPriorTopic && !input.referralContext
+    ? '¿De qué curso te gustaría conocer los temas o la descripción?'
+    : null
   const productInfoRequest = /^(?:(?:hola|buenas|por favor)\s+)*(?:mas\s+)?(?:informacion|info|detalles)\s+(?:(?:de|del|sobre)\s+)?(?:el\s+)?productos?\s+(?:de\s+)?\S+(?:\s+por\s+favor)?$/.test(correctedMessage)
   const productVariants = !bankingQuestion && productInfoRequest
     ? findProductNameVariants(index, input.message)
     : []
-  const contextTopic = resolveConversationTopic(index, input.message, input.history || [], input.referralContext || '')
   const namedCards = namedCatalogCards(index, input.message, namedCatalogSection(correctQueryTypos(index, input.message)))
   const correctedNamedCard = namedCards.length === 1 &&
     !(` ${normalizeText(input.message)} `).includes(` ${normalizeText(namedCards[0].fields.name)} `)
     ? namedCards[0]
     : null
   const explicitSection = namedCatalogSection(correctQueryTypos(index, input.message))
-  const originalCourseFollowUp = explicitSection === 'productos'
+  let lastAssistantIndex = -1
+  for (let i = topicHistory.length - 1; i >= 0; i--) {
+    if (topicHistory[i].role === 'assistant') {
+      lastAssistantIndex = i
+      break
+    }
+  }
+  const pendingTopicChange = topicHistory.slice(lastAssistantIndex + 1)
+    .some((item) => item.role === 'user' && mentionsNewCatalogTopic(index, item.content))
+  const originalCourseFollowUp = explicitSection === 'productos' || (isSyllabusFollowUp(input.message) && !contextTopic && pendingTopicChange)
     ? null
     : resolveCourseDetailsFollowUp(index, input.message, input.history || [])
-  const courseFollowUp = originalCourseFollowUp && contextTopic?.kind === 'selected' && contextTopic.card.document.section === 'cursos'
+  const courseFollowUp = (originalCourseFollowUp || isSyllabusFollowUp(input.message)) &&
+    contextTopic?.kind === 'selected' && contextTopic.card.document.section === 'cursos'
     ? { kind: 'selected' as const, card: contextTopic.card }
     : originalCourseFollowUp
   const messageNamesTopic = namesKnownTopic(index, input.message)
@@ -2333,7 +2595,7 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
 
   // The rules found no course, product or treatment for a follow-up: the model
   // rewrites it as a full question from the conversation and it is searched again
-  if (!salubelPaymentRequested && !bankingQuestion && !productVariants.length && !courseFollowUp && shouldRewriteFollowUp(input.message, input.history || [], messageNamesTopic, retrieval)) {
+  if (!beginnerOnly && !salubelPaymentRequested && !bankingQuestion && !productVariants.length && !courseFollowUp && !syllabus && !syllabusClarification && shouldRewriteFollowUp(input.message, input.history || [], messageNamesTopic, retrieval)) {
     const rewritten = await rewriteFollowUpQuestion({ apiKey, baseUrl, model, fallbackModel, message: input.message, history: input.history || [] })
     if (rewritten) {
       const retry = buildDbDocumentsContextBlock(index, rewritten, includePayment)
@@ -2347,22 +2609,67 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
     ? `[SEGUIMIENTO DE CURSO]\nEl cliente pregunta por ${courseFollowUp.card.fields.name}. Responde con la descripción o temas de esta ficha y solo un temario que identifique claramente ese mismo curso. No atribuyas información de otro curso. Si no hay temario detallado, comparte la descripción disponible sin inventar temas. Si no existe descripción ni temario, explica que no cuentas con ese detalle y ofrece consultar a un asesor por el WhatsApp del negocio solo si está documentado; si no está, ofrece consultar a un asesor sin inventar contacto.\n${courseFollowUp.card.body}`
     : ''
   const currentTopicCard = contextTopic?.kind === 'selected' ? contextTopic.card : correctedNamedCard
+  const generalCourseInfo = /\b(?:informacion|informes|info|detalles?|ficha|saber sobre|cuentame (?:del|sobre el) curso)\b/.test(correctedMessage)
+  const scheduleCard = currentTopicCard || (namedCards.length === 1 ? namedCards[0] : null)
+  if (generalCourseInfo && !retrieval.askedSchedule && contextTopic?.kind !== 'clarify' && scheduleCard?.document.section === 'cursos') {
+    const resolvedSchedule = findAskedCourseSchedule(index.blocks, `horario ${scheduleCard.fields.name}`)
+    if (resolvedSchedule?.card === scheduleCard) {
+      const scheduleBlock = `[HORARIO DEL CURSO PREGUNTADO]\nEl horario documentado de ${scheduleCard.fields.name} es: ${resolvedSchedule.schedule}\nSi el cliente pregunta por el horario o pide información general del curso, incluye este dato. No lo atribuyas a otra modalidad ni agregues una zona horaria que no esté documentada.`
+      retrieval = {
+        ...retrieval,
+        askedSchedule: resolvedSchedule,
+        askedScheduleBlock: scheduleBlock,
+        contextBlock: `${retrieval.contextBlock}\n\n${scheduleBlock}`,
+        matchedBlocks: [...new Set([...retrieval.matchedBlocks, scheduleCard, resolvedSchedule.source])],
+        documents: [...new Map([...retrieval.documents, scheduleCard.document, resolvedSchedule.source.document].map((document) => [document.id, document])).values()],
+      }
+    }
+  }
   const paymentCard = currentTopicCard || (namedCards.length === 1 ? namedCards[0] : null)
+  const asksCoursePrice = /\b(?:precio|precios|costo|cuesta|cuanto cuesta|cuanto vale|valor)\b/.test(correctedMessage)
+  const coursePricePayment = input.tenantId === SALUBEL_TENANT_ID && asksCoursePrice && !beginnerOnly &&
+    paymentCard?.document.section === 'cursos' && contextTopic?.kind !== 'clarify' && !syllabus &&
+    !/\b(?:temario|temas|horario|requisitos|incluye)\b/.test(correctedMessage)
   const paymentContext = normalizeText([...input.history.slice(-6).filter((item) => item.role === 'user').map((item) => item.content), input.message].join(' '))
-  const productPayment = paymentCard?.document.section === 'productos' || /\bproductos?\b/.test(paymentContext)
+  const productPayment = paymentCard ? paymentCard.document.section === 'productos' : /\bproductos?\b/.test(paymentContext)
   const presencialPayment = /\bpresencial\b/.test(paymentContext) && !/\b(?:online|en linea|virtual)\b/.test(paymentContext)
   const onlineCourse = !productPayment && !presencialPayment &&
     (paymentCard?.document.section === 'cursos' || /\bcursos?\b/.test(paymentContext)) &&
     /\b(?:online|en linea|virtual)\b/.test(paymentContext)
-  const stripeData = salubelPaymentRequested ? stripeOptionsWithSources(index, input.prompt) : { options: [], documentIds: [] }
+  const stripeData = salubelPaymentRequested || coursePricePayment ? stripeOptionsWithSources(index, input.prompt) : { options: [], documentIds: [] }
   const coursePrice = paymentCard?.document.section === 'cursos' ? paymentCard.fields.price || '' : ''
   const courseAmounts = [...coursePrice.matchAll(/\$\s*(\d[\d,]*(?:\.\d{1,2})?)(?:\s*(mxn|pesos|usd|d[oó]lares))?/gi)]
     .filter((match) => !/^(?:usd|d[oó]lares)$/i.test(match[2] || ''))
   const selectedStripe = courseAmounts.length === 1
     ? stripeData.options.filter((option) => Number(option.price) === Number(courseAmounts[0][1].replace(/,/g, '')))
     : stripeData.options
-  const salubelPayment = salubelPaymentRequested
-    ? salubelPaymentReply(paymentLocation(input.message, input.history || []), bankingSource, selectedStripe, !productPayment && !presencialPayment, onlineCourse)
+  const recordingFaq = !syllabus && !syllabusClarification
+    ? findRecordingFaq(index, input.message, topicHistory, contextTopic)
+    : null
+  const recordingFaqAnswer = recordingFaq ? /^\s*Respuesta\s*:\s*([\s\S]+)/im.exec(recordingFaq.body)?.[1]?.trim() || '' : ''
+  const recordingFaqOnly = !/\b(?:precio|precios|costo|cuesta|pago|pagar|transferencia|deposito|horario|temario)\b/.test(correctedMessage)
+  const combinedPriceReply = combinedPricePayment
+    ? contextTopic?.kind === 'clarify'
+      ? `¿De cuál te gustaría conocer el precio: ${contextTopic.cards.map((card) => card.fields.name.replace(/[.\s]+$/, '')).join(' o ')}?`
+      : paymentCard
+      ? paymentCard.fields.price
+        ? `Precio documentado ${paymentCard.document.section === 'cursos' ? 'del curso' : 'del producto'} ${paymentCard.fields.name.replace(/[.\s]+$/, '')}: ${paymentCard.fields.price}`
+        : `Un asesor puede confirmar el precio ${paymentCard.document.section === 'cursos' ? 'del curso' : 'del producto'} ${paymentCard.fields.name.replace(/[.\s]+$/, '')} antes de pagar.`
+      : '¿De qué curso o producto deseas conocer el precio?'
+    : ''
+  const salubelPayment = salubelPaymentRequested || coursePricePayment
+    ? [
+      combinedPriceReply || (coursePricePayment && coursePrice
+        ? `Precio documentado del curso ${paymentCard.fields.name.replace(/[.\s]+$/, '')}: ${coursePrice}`
+        : coursePricePayment ? 'Un asesor puede confirmar el precio del curso antes de pagar.' : ''),
+      coursePricePayment && retrieval.explicitUnavailableReply ? retrieval.explicitUnavailableReply
+        : coursePricePayment && /Empieza indicando que el curso no tiene fechas disponibles/.test(retrieval.courseAvailabilityBlock)
+        ? `Por el momento no hay fechas disponibles para ${paymentCard.fields.name.replace(/[.\s]+$/, '')}.`
+        : '',
+      recordingFaqAnswer,
+      beginnerReply,
+      salubelPaymentReply(requestedPaymentLocation, domesticBankingSource, foreignBankingSource, selectedStripe, !productPayment && !presencialPayment, onlineCourse, whatsapp),
+    ].filter(Boolean).join('\n\n')
     : null
   const contextTopicBlock = currentTopicCard
     ? `[TEMA ACTUAL DE LA CONVERSACIÓN]\nLa pregunta actual se refiere a ${currentTopicCard.document.section === 'cursos' ? 'el curso' : 'el producto'} ${currentTopicCard.fields.name}, identificado por el nombre escrito, la conversación o el anuncio. Responde usando su ficha, sin atribuirle datos de otro artículo.`
@@ -2387,6 +2694,19 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
       matchedBlocks: productVariants,
       documents: Array.from(new Map(productVariants.map((card) => [card.document.id, card.document])).values()),
     }
+  }
+  if (syllabus) {
+    retrieval = { ...retrieval, matchedBlocks: [syllabus.block], documents: [syllabus.block.document] }
+  }
+  if (recordingFaqAnswer && recordingFaq) {
+    retrieval = recordingFaqOnly
+      ? { ...retrieval, matchedBlocks: [recordingFaq], documents: [recordingFaq.document] }
+      : {
+          ...retrieval,
+          contextBlock: `${retrieval.contextBlock}\n\n[FAQ SOBRE GRABACIONES]\nResponde también la duda sobre grabaciones usando esta ficha, sin inventar condiciones:\n${recordingFaq.body}`,
+          matchedBlocks: [...new Set([...retrieval.matchedBlocks, recordingFaq])],
+          documents: [...new Map([...retrieval.documents, recordingFaq.document].map((document) => [document.id, document])).values()],
+        }
   }
   const { documents, contextBlock, matchedBlocks, hasCourses, hasTreatments, paymentText, timeZone, businessFacts, askedDatesBlock, unavailableModalitiesBlock, courseAvailabilityBlock, priorityCourseBlock, explicitUnavailableReply, unavailableCourseModalities, askedScheduleBlock, askedSchedule, alternativeCourseOffer, alternativeCourseBlock, alternativeDate } = retrieval
 
@@ -2419,14 +2739,15 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
 
   const trimmedHistory = input.history.slice(-12)
   const paymentFlowGuard = buildPaymentFlowGuard(input.message, input.history || [])
-  const systemPrompt = buildSystemPrompt(input.prompt, contextBlock, input.referralContext || '', hasTreatments, timeZone) + paymentFlowGuard
+  const beginnerRule = beginnerReply ? `\n\n[REGLA DE ACCESO A CURSOS]\n${beginnerReply} Esta regla se refiere a tomar el curso, no a la autorización para aplicar tratamientos. Responde también las demás preguntas del cliente usando los documentos.` : ''
+  const systemPrompt = buildSystemPrompt(input.prompt, contextBlock, input.referralContext || '', hasTreatments, timeZone) + paymentFlowGuard + beginnerRule
   const messages = [
     { role: 'system' as const, content: systemPrompt },
     ...trimmedHistory.map((m) => ({ role: (m.role === 'user' ? 'user' : 'assistant') as 'user' | 'assistant', content: String(m.content || '') })),
     { role: 'user' as const, content: input.message },
   ]
 
-  const enrollmentReply = salubelPayment || bankingQuestion || productVariants.length || courseFollowUp || unavailableModalitiesBlock || courseAvailabilityBlock
+  const enrollmentReply = salubelPayment || bankingQuestion || recordingFaqAnswer || beginnerOnly || productVariants.length || courseFollowUp || syllabus || syllabusClarification || unavailableModalitiesBlock || courseAvailabilityBlock
     ? null
     : buildEnrollmentModalityReply(input.message, input.history || []) ||
       buildEnrollmentInterestReply(input.message, input.history || [])
@@ -2451,7 +2772,15 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
   const fixedReply = salubelPayment
     ? salubelPayment
     : bankingQuestion
-    ? bankingReply(bankingSource, input.tenantId)
+    ? [combinedPriceReply, recordingFaqAnswer, beginnerReply, bankingReply(bankingSource, input.tenantId, whatsapp)].filter(Boolean).join('\n\n')
+    : beginnerOnly
+    ? beginnerReply
+    : recordingFaqOnly && recordingFaqAnswer
+    ? recordingFaqAnswer
+    : syllabusClarification
+    ? syllabusClarification
+    : syllabus
+    ? `Temario ${syllabus.name}:\n\n${syllabus.topics}`
     : productVariants.length
     ? buildProductVariantsReply(productVariants)
     : enrollmentReply
@@ -2490,15 +2819,18 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
     })
   } catch (_e) { /* no-op */ }
 
-  let answer = String(completion.answer || '')
-    .replace(/SIMBOLO_DOLAR/g, '$')
-    .replace(/\r\n/g, '\n')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
+  const rawAnswer = String(completion.answer || '')
+  let answer = syllabus && fixedReply === rawAnswer
+    ? rawAnswer.trim()
+    : rawAnswer
+      .replace(/SIMBOLO_DOLAR/g, '$')
+      .replace(/\r\n/g, '\n')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
 
   const replacedBankingDetails = !salubelPayment && !bankingQuestion && containsBankingDetails(answer)
-  if (replacedBankingDetails) answer = bankingReply(bankingSource, input.tenantId)
+  if (replacedBankingDetails) answer = bankingReply(bankingSource, input.tenantId, whatsapp)
 
   const priceCard = currentTopicCard || (namedCards.length === 1 ? namedCards[0] : null)
   const contradictoryFreeCoursePrice = findContradictoryFreeCoursePrice(answer, index, priceCard)
@@ -2529,10 +2861,17 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
       'Por el momento tenemos dificultades técnicas temporales. Por favor contáctanos por WhatsApp y un asesor humano te atenderá de inmediato. ¡Gracias por tu comprensión!'
   }
 
+  if (beginnerReply && !beginnerOnly && !salubelPayment && !bankingQuestion &&
+    !NOT_UNDERSTOOD_MARKER.test(answer) && !NO_ANSWER_MARKER.test(answer) &&
+    !normalizeText(answer).includes(normalizeText(beginnerReply))) {
+    answer = `${answer}\n\n${beginnerReply}`
+  }
+
   // The model's markers are never sent as text: a message it could not
   // understand gets a request to rephrase, a missing answer is always blocked.
   // Both are decided here, without the judge.
   let markerEval: { category: AutoEvalCategory; reason: string } | null = null
+  let courseDescriptionFallback = false
   if (NOT_UNDERSTOOD_MARKER.test(answer)) {
     const clarification = buildClarificationReply(input.history || [], hasCourses)
     if (clarification) {
@@ -2551,6 +2890,7 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
   } else if (NO_ANSWER_MARKER.test(answer)) {
     if (courseFollowUp?.kind === 'selected') {
       answer = buildCourseDetailsFallback(courseFollowUp.card, findBusinessProfileBlocks(index.blocks, []))
+      courseDescriptionFallback = !NO_INFORMATION_PHRASE.test(answer) && !/no cuento con ese detalle/i.test(answer)
       markerEval = {
         category: 'correct',
         reason: 'Seguimiento de curso: se usa la descripción documentada o se ofrece consultar a un asesor.',
@@ -2564,6 +2904,7 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
           : '',
         buildCourseDetailsFallback(correctedNamedCard, []),
       ].filter(Boolean).join('\n\n')
+      courseDescriptionFallback = true
       markerEval = {
         category: 'correct',
         reason: 'Se identificó el curso con una corrección inequívoca y se usa su descripción documentada.',
@@ -2593,15 +2934,14 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
     }
   }
 
-  const asksScheduleOrInfo = /\b(?:horarios?|informaci[oó]n|informes|info|detalles?|ficha)\b/i.test(input.message)
+  const asksScheduleOrInfo = generalCourseInfo || /\bhorarios?\b/.test(correctedMessage)
   const clarificationAnswer = /¿(?:te refieres|de qu[eé] curso|qu[eé] curso|cu[aá]l curso)\b/i.test(answer)
-  if (askedSchedule && asksScheduleOrInfo && !fixedReply && !enrollmentReply && !replacedBankingDetails && !clarificationAnswer &&
+  if (askedSchedule && asksScheduleOrInfo && (!fixedReply || courseDescriptionFallback) && !enrollmentReply && !replacedBankingDetails && !clarificationAnswer &&
+    (!markerEval || courseDescriptionFallback) && !NO_INFORMATION_PHRASE.test(answer) &&
     !NOT_UNDERSTOOD_MARKER.test(answer) && !NO_ANSWER_MARKER.test(answer) &&
     !normalizeText(answer).includes(normalizeText(askedSchedule.schedule))) {
     const scheduleSentence = `El horario del curso ${askedSchedule.card.fields.name.replace(/[.\s]+$/, '')} es ${askedSchedule.schedule}`
-    answer = explicitUnavailableReply || /Empieza indicando que el curso no tiene fechas disponibles/.test(courseAvailabilityBlock)
-      ? `${answer}\n\n${scheduleSentence}`
-      : `${scheduleSentence}\n\n${answer}`
+    answer = `${answer}\n\n${scheduleSentence}`
   }
 
   if (!markerEval && opts.autocuratorEnabled !== false) {
@@ -2613,17 +2953,21 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
   // A treatment list or catalog summary covers every item, more than the top
   // blocks: the judge checks the answer against the same text the bot saw
   const contextText = String(contextBlock || '')
-  const matchedBlocksText = /^Catalogo resumido|BLOQUE: LISTA DE TRATAMIENTOS\]/.test(contextText)
+  const matchedBlocksTextBase = /^Catalogo resumido|BLOQUE: LISTA DE TRATAMIENTOS\]/.test(contextText)
     ? `${contextText}\n\n${askedScheduleBlock}\n\n${alternativeCourseBlock}\n\n${contextTopicBlock}`
     : `${matchedBlocksToText(matchedBlocksForJudge)}\n\n${askedDatesBlock}\n\n${unavailableModalitiesBlock}\n\n${courseAvailabilityBlock}\n\n${priorityCourseBlock}\n\n${askedScheduleBlock}\n\n${alternativeCourseBlock}\n\n${courseFollowUpBlock}\n\n${contextTopicBlock}\n\n---\n\n[Datos del negocio]\n${businessFacts}`.trim()
+  const matchedBlocksText = `${matchedBlocksTextBase}${beginnerRule}`
   const paymentSourceIds = salubelPayment
     ? index.documents.filter((document) => document.isActive && (
-        (document.id === bankingSource?.document.id && !!bankingSource && answer.includes(bankingSource.content)) ||
+        ([domesticBankingSource, foreignBankingSource].some((source) => document.id === source?.document.id && !!source && answer.includes(source.content))) ||
+        (Boolean((coursePricePayment && coursePrice) || (combinedPriceReply && paymentCard)) && document.id === paymentCard?.document.id) ||
+        (Boolean(recordingFaqAnswer) && document.id === recordingFaq?.document.id) ||
+        (Boolean(whatsapp) && /^infogeneral(?:\.md)?$/i.test(document.title.trim())) ||
         (stripeData.documentIds.includes(document.id) && selectedStripe.some((option) => answer.includes(option.url) && document.content.includes(option.url)))
       )).map((document) => document.id)
     : []
   const matchedBlockRefs = matchedBlocksToRefs(salubelPayment
-    ? index.blocks.filter((block) => paymentSourceIds.includes(block.document.id) && (block.body.includes('buy.stripe.com') || /datos bancarios publicos/.test(block.normalizedTitle)))
+    ? index.blocks.filter((block) => paymentSourceIds.includes(block.document.id) && (block === paymentCard || block === recordingFaq || block.body.includes('buy.stripe.com') || /datos bancarios (?:publicos|extranjero)/.test(block.normalizedTitle)))
     : matchedBlocksForJudge)
 
   let evalCategory: AutoEvalCategory = 'correct'
@@ -2766,7 +3110,13 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
 
   return {
     answer,
-    sources: (salubelPayment ? index.documents.filter((document) => paymentSourceIds.includes(document.id)) : bankingQuestion || replacedBankingDetails ? (bankingSource ? [bankingSource.document] : []) : documents).map((document) => ({
+    preserveFullAnswer: Boolean(fixedReply && (
+      (syllabus && (answer === fixedReply || (beginnerReply && answer === `${fixedReply}\n\n${beginnerReply}`))) ||
+      (combinedPricePayment && answer === fixedReply)
+    )),
+    sources: (salubelPayment ? index.documents.filter((document) => paymentSourceIds.includes(document.id)) : bankingQuestion || replacedBankingDetails
+      ? [...new Map([...(bankingSource ? [bankingSource.document] : []), ...(bankingQuestion && combinedPriceReply && paymentCard ? [paymentCard.document] : []), ...(bankingQuestion && recordingFaqAnswer && recordingFaq ? [recordingFaq.document] : [])].map((document) => [document.id, document])).values()]
+      : documents).map((document) => ({
       id: document.id,
       title: document.title,
       section: document.section,

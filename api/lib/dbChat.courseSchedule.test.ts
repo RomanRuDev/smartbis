@@ -53,6 +53,65 @@ test('the repository schedule list resolves Lipoenzimas without using the combin
   assert.equal(findAskedCourseSchedule(index.blocks, 'horario del curso de Lipoenzimas')?.schedule, '10:00 AM - 2:00 PM')
 })
 
+test('general course information preserves the response and adds only its documented schedule', async () => {
+  const keys = ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'SUPABASE_PUBLISHABLE_KEY', 'LLM_API_KEY', 'LLM_BASE_URL'] as const
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
+  process.env.SUPABASE_URL = 'https://supabase.test'
+  process.env.SUPABASE_SECRET_KEY = 'test-secret'
+  process.env.SUPABASE_PUBLISHABLE_KEY = 'test-anon'
+  process.env.LLM_API_KEY = 'test-llm'
+  process.env.LLM_BASE_URL = 'https://model.test'
+  const tenantId = `info-schedule-${randomUUID()}`
+  const storePath = path.resolve(process.cwd(), 'clientsdata', '_meta_store', `pos_${tenantId}.json`)
+  const originalFetch = globalThis.fetch
+  const responses = [
+    'Lipoenzimas enseña aplicación de enzimas. El precio es $595 MXN.',
+    JSON.stringify({ category: 'correct', reason: 'Respaldado por la ficha.' }),
+    'Lipoenzimas enseña aplicación de enzimas. El precio es $595 MXN.',
+    JSON.stringify({ category: 'correct', reason: 'Respaldado por la ficha.' }),
+    '[NO_RESPONDER]',
+    'Lipoenzimas enseña aplicación de enzimas. Horario: 1:00 pm a 5:00 pm (Hora local de Hermosillo, Sonora).',
+    JSON.stringify({ category: 'correct', reason: 'Respaldado por la ficha.' }),
+  ]
+  let calls = 0
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input))
+    if (url.hostname === 'supabase.test') return Response.json([{
+      id: document.id, tenant_id: tenantId, title: document.title, doc_type: 'markdown', is_active: true,
+      updated_at: document.updatedAt, content_markdown: `${content.slice(content.indexOf('[CURSO]'))}\n\n[CURSO]\nNombre del curso: Mesobotox\nDescripción: Técnica de rejuvenecimiento.\nHorario: 10:00 am a 2:00 pm`,
+    }])
+    assert.equal(url.hostname, 'model.test')
+    const answer = responses[calls++]
+    assert.ok(answer)
+    return Response.json({ choices: [{ message: { content: answer }, finish_reason: 'stop' }] })
+  }
+  try {
+    const original = 'Lipoenzimas enseña aplicación de enzimas. El precio es $595 MXN.'
+    const added = '\n\nEl horario del curso Lipoenzimas es 1:00 pm a 5:00 pm (Hora local de Hermosillo, Sonora)'
+    const direct = await generateDbAgentAnswer({ tenantId, prompt: '', message: 'Más información del curso Lipoenzimas', history: [] })
+    assert.equal(direct.answer, original + added)
+    const fromAd = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: 'Mas informaicon del curso', history: [],
+      referralContext: 'Anuncio: ID de anuncio 123 · anuncio Curso Lipoenzimas',
+    })
+    assert.equal(fromAd.answer, original + added)
+    const fallback = await generateDbAgentAnswer({ tenantId, prompt: '', message: 'información del curso mesabotoz', history: [] })
+    assert.match(fallback.answer, /Técnica de rejuvenecimiento/)
+    assert.match(fallback.answer, /10:00 am a 2:00 pm/)
+    const alreadyPresent = await generateDbAgentAnswer({ tenantId, prompt: '', message: 'información del curso Lipoenzimas', history: [] })
+    assert.equal((alreadyPresent.answer.match(/1:00 pm a 5:00 pm/g) || []).length, 1)
+    assert.equal(calls, responses.length)
+    for (const result of [direct, fromAd, fallback, alreadyPresent]) assert.equal(result.autoEval.blocked, false)
+  } finally {
+    globalThis.fetch = originalFetch
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key]
+      else process.env[key] = previous[key]
+    }
+    if (fs.existsSync(storePath)) fs.unlinkSync(storePath)
+  }
+})
+
 test('a separate schedule list requires an exact and unambiguous course name', () => {
   const index = createSearchIndex({ tenantId: 'schedule-list', documents: [{ ...document, content: `[HORARIOS]
 10:00 AM - 2:00 PM

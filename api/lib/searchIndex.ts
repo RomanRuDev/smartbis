@@ -551,14 +551,18 @@ function splitDocumentIntoBlocks(document: WorkspaceDocument) {
     // "[CURSO]" followed by "Nombre del curso: ..." is one card, not an empty
     // heading block plus the card
     const onlyHeadingSoFar = currentLines.filter((current) => current.trim()).every(isStructuredHeading)
+    const currentIsNamedSyllabus = currentLines.some((current) => /^\s*\[temario\]\s*$/i.test(current)) &&
+      currentLines.some((current) => /^\s*\[curso\]\s+\S/i.test(current))
+    const isSyllabusContentHeading = currentIsNamedSyllabus && /^\s*\[temario_del_curso\]\s*$/i.test(line)
     const startsNewBlock =
       currentLines.length > 0 &&
+      !isSyllabusContentHeading &&
       (isStructuredHeading(line) || (isNamedField(line) && !onlyHeadingSoFar))
 
     if (startsNewBlock) {
       // A short title paragraph right above a heading names the new block
       // ("FIBROBLAST" above "[Temario]"), so it moves along with it
-      const carriedTitle = isStructuredHeading(line) ? takeTrailingTitleLine(currentLines) : null
+      const carriedTitle = isStructuredHeading(line) && !currentIsNamedSyllabus ? takeTrailingTitleLine(currentLines) : null
       const currentBlock = currentLines.join('\n').trim()
       if (currentBlock) {
         blocks.push(currentBlock)
