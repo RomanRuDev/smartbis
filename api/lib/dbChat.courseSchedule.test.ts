@@ -45,6 +45,7 @@ test('the requested course schedule is retrieved from its card without losing ca
   assert.equal(findAskedCourseSchedule(index.blocks, 'horario de curso Microrellenos'), null)
   assert.equal(findAskedCourseSchedule(index.blocks, 'horario de producto Lipoenzimas'), null)
   assert.equal(findAskedCourseSchedule(index.blocks, 'horario de Lipoenzimas y Peptonas y Lipoenzimas'), null)
+  assert.equal(buildDbDocumentsContextBlock(index, 'Hola aun hay cupo para el curso de Lipoenzimas?').askedSchedule?.schedule, '1:00 pm a 5:00 pm (Hora local de Hermosillo, Sonora)')
 })
 
 test('Fibroblast schedule stays available for abbreviated questions and contextual follow-ups', async () => {
@@ -82,7 +83,9 @@ Online: Práctica demostrativa.`
     assert.equal(url.hostname, 'model.test')
     const body = JSON.parse(String(init?.body))
     const judge = body.messages.some((item: { content: string }) => /juez|auto.curador/i.test(item.content))
-    const answer = judge ? JSON.stringify({ category: 'correct', reason: 'Respaldado por la ficha.' }) : `Curso ${courseName}\n\nTécnica avanzada. El costo online es $595 MXN.`
+    const answer = judge ? JSON.stringify({ category: 'correct', reason: 'Respaldado por la ficha.' })
+      : /dicienbre/i.test(body.messages.at(-1)?.content || '') ? 'Sí, el curso es el 2 de diciembre, pero no podemos confirmar la hora porque no contamos con ella.'
+      : `Curso ${courseName}\n\nTécnica avanzada. El costo online es $595 MXN.`
     return Response.json({ choices: [{ message: { content: answer }, finish_reason: 'stop' }] })
   }
   try {
@@ -103,6 +106,20 @@ Online: Práctica demostrativa.`
     assert.match(followUp.answer, /10:00 am a 2:00 pm/)
     assert.match(followUp.answer, /Fibroblast/)
     assert.equal(followUp.preserveFullAnswer, true)
+    const timeFollowUp = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: 'Y la hora?', history,
+    }, { autocuratorEnabled: false })
+    assert.match(timeFollowUp.answer, /Fibroblast.*10:00 am a 2:00 pm/)
+    const dateAndTime = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: 'Es el dos de dicienbre verdad?, y la hora?', history,
+    }, { autocuratorEnabled: false })
+    assert.match(dateAndTime.answer, /2 de diciembre/)
+    assert.match(dateAndTime.answer, /Fibroblast.*10:00 am a 2:00 pm/)
+    assert.doesNotMatch(dateAndTime.answer, /no podemos confirmar/)
+    const availability = await generateDbAgentAnswer({
+      tenantId, prompt: '', message: `Hola aun hay cupo para el curso de ${courseName}?`, history: [],
+    }, { autocuratorEnabled: false })
+    assert.match(availability.answer, /10:00 am a 2:00 pm/)
     const withCurator = await generateDbAgentAnswer({
       tenantId, prompt: '', message: 'Cual es el horario del curso', history,
     }, { autocuratorEnabled: true })
@@ -150,6 +167,9 @@ test('the repository schedule list resolves Lipoenzimas without using the combin
   const localContent = fs.readFileSync(path.resolve(process.cwd(), 'content', 'cursos.md'), 'utf8')
   const index = createSearchIndex({ tenantId: 'repository-schedule', documents: [{ ...document, content: localContent }] })
   assert.equal(findAskedCourseSchedule(index.blocks, 'horario del curso de Lipoenzimas')?.schedule, '10:00 AM - 2:00 PM')
+  const mesobotox = findAskedCourseSchedule(index.blocks, 'horario del curso de Mesobotox')
+  assert.equal(mesobotox?.schedule, '10:00 AM - 2:00 PM')
+  assert.equal(mesobotox?.source, mesobotox?.card)
 })
 
 test('general course information preserves the response and adds only its documented schedule', async () => {
@@ -262,7 +282,7 @@ Nombre del curso: Peptonas y Lipoenzimas.` }] })
   assert.equal(both.explicitUnavailableReply, null)
 })
 
-test('general course information includes the schedule from its card without adding one to price-only questions', async () => {
+test('course information and price include the schedule from the correct card', async () => {
   const keys = ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'SUPABASE_PUBLISHABLE_KEY', 'LLM_API_KEY', 'LLM_BASE_URL'] as const
   const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
   process.env.SUPABASE_URL = 'https://supabase.test'
@@ -313,7 +333,7 @@ test('general course information includes the schedule from its card without add
     const price = await generateDbAgentAnswer({
       tenantId, prompt: '', message: 'precio del curso Lipoenzimas online', history: [],
     })
-    assert.doesNotMatch(price.answer, /horario|01:00pm/)
+    assert.match(price.answer, /horario.*01:00pm a 5:00 pm/)
     const ad = await generateDbAgentAnswer({
       tenantId, prompt: '', message: 'información del curso', history: [],
       referralContext: 'Anuncio: ID de anuncio 123 · anuncio Curso Lipoenzimas',
