@@ -48,6 +48,9 @@ test('detects requests and follow-ups for banking details without treating proof
     assert.equal(isBankingQuestion(message, []), true, message)
   }
   assert.equal(isBankingQuestion('¿A nombre de quién?', [{ role: 'assistant', content: 'Estos son los datos de la cuenta bancaria.' }]), true)
+  assert.equal(isBankingQuestion('¿Cuál es la hora?', [{ role: 'assistant', content: 'Estos son los datos de la cuenta bancaria.' }]), false)
+  assert.equal(isBankingQuestion('Muy bien, quiero los datos de pago para pagar el curso', []), true)
+  assert.equal(isBankingQuestion('Quiero inscribirme al curso', []), true)
   for (const message of ['Ya hice la transferencia', 'Ya deposité', 'Envío el comprobante', '¿Cuánto cuesta el curso?', '¿qué cuenta ese curso? ¿qué temas lleva?']) {
     assert.equal(isBankingQuestion(message, []), false, message)
   }
@@ -66,9 +69,11 @@ test('live chat uses active tenant banking data and replaces model-generated acc
   process.env.LLM_API_KEY = 'test-llm'
   process.env.LLM_BASE_URL = 'https://model.test'
   const originalFetch = globalThis.fetch
-  let content = `[DATOS_BANCARIOS_PUBLICOS]\n${banking}\n\n[DATOS_BANCARIOS_EXTRANJERO]\n${foreignBanking}\n[OTRA_SECCION]\nCuenta: 9999999999999999`
+  let content = `[DATOS_BANCARIOS_PUBLICOS]\n${banking}\n\n[DATOS_BANCARIOS_EXTRANJERO]\n${foreignBanking}\n\n[CONTACTO]\nWhatsApp oficial (mensajes, inscripciones, compras, asesoría): +52 1 662 335 8779\n[OTRA_SECCION]\nCuenta: 9999999999999999`
   let modelCalls = 0
-  globalThis.fetch = async (input) => {
+  let modelAnswer = 'Cuenta antigua: 9999999999999999'
+  let modelPrompt = ''
+  globalThis.fetch = async (input, init) => {
     const url = new URL(String(input))
     if (url.hostname === 'supabase.test') {
       assert.equal(url.searchParams.get('tenant_id'), 'eq.banking-integration')
@@ -80,7 +85,8 @@ test('live chat uses active tenant banking data and replaces model-generated acc
     }
     assert.equal(url.hostname, 'model.test')
     modelCalls++
-    return Response.json({ choices: [{ message: { content: 'Cuenta antigua: 9999999999999999' }, finish_reason: 'stop' }] })
+    modelPrompt = String(init?.body)
+    return Response.json({ choices: [{ message: { content: modelAnswer }, finish_reason: 'stop' }] })
   }
   try {
     const input = {
@@ -92,7 +98,8 @@ test('live chat uses active tenant banking data and replaces model-generated acc
     const direct = await generateDbAgentAnswer(input, { autocuratorEnabled: false })
     assert.ok(direct.answer.includes(foreignBanking))
     assert.doesNotMatch(direct.answer, /012345678901234567/)
-    assert.doesNotMatch(direct.answer, /662 335 8779|662\) 212-0623|inscripción|curso/)
+    assert.match(direct.answer, /WhatsApp al \+52 1 662 335 8779/)
+    assert.doesNotMatch(direct.answer, /662\) 212-0623|inscripción|curso/)
     assert.deepEqual(direct.sources.map((source) => source.id), ['general'])
     assert.equal(direct.autoEval.blocked, false)
     assert.equal(modelCalls, 0)
@@ -117,6 +124,34 @@ test('live chat uses active tenant banking data and replaces model-generated acc
     assert.equal(generated.answer, direct.answer)
     assert.equal(generated.autoEval.blocked, false)
     assert.equal(modelCalls, 1)
+
+    const coursePaymentRequest = await generateDbAgentAnswer({
+      ...input,
+      message: 'Muy bien, quiero los datos de pago para pagar el curso Ejemplo',
+      history: [],
+    }, { autocuratorEnabled: false })
+    assert.match(coursePaymentRequest.answer, /012345678901234567/)
+    assert.match(coursePaymentRequest.answer, /WhatsApp al \+52 1 662 335 8779/)
+    assert.match(coursePaymentRequest.answer, /nombre completo.*nombre exacto del curso.*modalidad/i)
+    assert.equal(coursePaymentRequest.autoEval.blocked, false)
+
+    content += '\n[WHATSAPP_OFICIAL]\n+52 55 1234 5678'
+    const unrelated = await generateDbAgentAnswer({
+      ...input, message: 'En caso de que mi piel es sca el botox no me seca mas la piel?',
+      history: [{ role: 'user', content: 'Información del curso Ejemplo' }, { role: 'assistant', content: '¿Te gustaría inscribirte?' }],
+    }, { autocuratorEnabled: false })
+    assert.doesNotMatch(unrelated.answer, /9999999999999999|012345678901234567|CLABE|transferencia/i)
+    assert.match(unrelated.answer, /asesor.*WhatsApp al \+52 55 1234 5678/)
+
+    modelAnswer = '[NO_RESPONDER]'
+    const unknownAnswer = await generateDbAgentAnswer({
+      ...input, message: 'En caso de que mi piel es sca el botox no me seca mas la piel?',
+      history: [{ role: 'user', content: 'Información del curso Ejemplo' }, { role: 'assistant', content: '¿Te gustaría inscribirte?' }],
+    }, { autocuratorEnabled: true })
+    assert.match(modelPrompt, /TEMA ACTUAL DE LA CONVERSACI.*curso Ejemplo/)
+    assert.match(unknownAnswer.answer, /asesor.*WhatsApp al \+52 55 1234 5678/)
+    assert.doesNotMatch(unknownAnswer.answer, /CLABE|9999999999999999|012345678901234567/)
+    assert.equal(unknownAnswer.autoEval.blocked, false)
 
     content = '[DATOS_BANCARIOS_PUBLICOS]\nTitular: Por confirmar'
     const missing = await generateDbAgentAnswer(input, { autocuratorEnabled: false })

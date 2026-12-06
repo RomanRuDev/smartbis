@@ -31,6 +31,9 @@ test('resolves known locations and treats unrecognized or contradictory location
   assert.equal(isPaymentOptionsRequest('Ya hice la transferencia', history), false)
   assert.equal(isPaymentOptionsRequest('¿Cuánto tarda la transferencia?', history), false)
   assert.equal(isPaymentOptionsRequest('¿Qué incluye el curso?', history), false)
+  assert.equal(isPaymentOptionsRequest('mi piel se seca mas', history), false)
+  assert.equal(isPaymentOptionsRequest('Quiero inscribirme', []), true)
+  assert.equal(isPaymentOptionsRequest('¿Cuánto cuesta el curso?', []), false)
   assert.equal(isPaymentOptionsRequest('¿Cómo pago y envío mi comprobante?', []), true)
 })
 
@@ -60,7 +63,7 @@ test('Salubel replies with the right options for Tijuana, overseas and unknown l
   process.env.LLM_API_KEY = 'test-llm'
   process.env.LLM_BASE_URL = 'https://model.test'
   const originalFetch = globalThis.fetch
-  let content = `${banking}\n\n${foreignBanking}\n\n[WHATSAPP_OFICIAL]\n+52 55 1234 5678`
+  let content = `${banking}\n\n${foreignBanking}\n\n[CONTACTO]\nWhatsApp oficial (mensajes, inscripciones, compras, asesoría): +52 1 662 335 8779\nTeléfono del local (solo llamadas en horario de atención): (662) 212-0623`
   let courses = ''
   let products = ''
   let faq = ''
@@ -93,6 +96,7 @@ test('Salubel replies with the right options for Tijuana, overseas and unknown l
     assert.match(uncertain.answer, /fuera de México[\s\S]*example595[\s\S]*example895/)
     const direct = await get('¿Cómo pago?', [])
     assert.match(direct.answer, /012345678901234567/)
+    assert.match(direct.answer, /WhatsApp al \+52 1 662 335 8779/)
     assert.match(direct.answer, /example595/)
     assert.equal(direct.autoEval.blocked, false)
     assert.deepEqual(direct.sources.map((source) => source.id), ['general'])
@@ -101,11 +105,13 @@ test('Salubel replies with the right options for Tijuana, overseas and unknown l
     assert.match(course.answer, /example595/)
     assert.doesNotMatch(course.answer, /example895/)
     assert.match(course.answer, /confirmaremos la inscripción.*enlace de la plataforma online/)
-    assert.match(course.answer, /WhatsApp al \+52 55 1234 5678/)
+    assert.match(course.answer, /WhatsApp al \+52 1 662 335 8779/)
+    assert.match(course.answer, /comprobante.*nombre completo.*nombre exacto del curso.*modalidad/i)
     const priceAndPayment = await get('¿Cuánto cuesta el curso Mesobotox y dónde pago?', [])
     assert.match(priceAndPayment.answer, /Mesobotox.*\$595 MXN/)
     assert.match(priceAndPayment.answer, /dentro de México[\s\S]*012345678901234567/)
-    assert.match(priceAndPayment.answer, /WhatsApp al \+52 55 1234 5678/)
+    assert.match(priceAndPayment.answer, /WhatsApp al \+52 1 662 335 8779/)
+    assert.match(priceAndPayment.answer, /comprobante.*nombre completo.*nombre exacto del curso.*modalidad/i)
     assert.deepEqual(new Set(priceAndPayment.sources.map((source) => source.id)), new Set(['general', 'courses']))
     const courseHistory: DbConversationMessage[] = [
       { role: 'user', content: 'Más información de Mesobotox online' },
@@ -117,6 +123,8 @@ test('Salubel replies with the right options for Tijuana, overseas and unknown l
       assert.match(followUp.answer, /012345678901234567/, question)
       assert.match(followUp.answer, /example595/, question)
       assert.doesNotMatch(followUp.answer, /example895/, question)
+      assert.match(followUp.answer, /WhatsApp al \+52 1 662 335 8779/, question)
+      assert.match(followUp.answer, /comprobante.*nombre completo.*nombre exacto del curso.*modalidad/i, question)
       assert.deepEqual(new Set(followUp.sources.map((source) => source.id)), new Set(['general', 'courses']))
       assert.equal(followUp.preserveFullAnswer, true)
     }
@@ -144,6 +152,7 @@ test('Salubel replies with the right options for Tijuana, overseas and unknown l
     assert.match(productFollowUp.answer, /producto Regenerant.*\$395 MXN/)
     assert.match(productFollowUp.answer, /012345678901234567/)
     assert.doesNotMatch(productFollowUp.answer, /Mesobotox|buy\.stripe\.com/)
+    assert.doesNotMatch(productFollowUp.answer, /nombre exacto del curso|modalidad \(Online/, 'product payment should not request course details')
     const ambiguous = await get('¿cuánto cuesta y cómo puedo pagarlo?', [
       { role: 'user', content: 'información de Regenerant y Otro producto' },
     ])
@@ -168,7 +177,10 @@ test('Salubel replies with the right options for Tijuana, overseas and unknown l
     products = ''
     const priceOnly = await get('¿Cuál es el precio del curso Mesobotox?', [])
     assert.match(priceOnly.answer, /Mesobotox.*\$595 MXN/)
-    assert.match(priceOnly.answer, /012345678901234567/)
+    assert.doesNotMatch(priceOnly.answer, /012345678901234567|GB82WEST|buy\.stripe\.com/)
+    const enrollment = await get('Quiero inscribirme al curso Mesobotox', [])
+    assert.match(enrollment.answer, /012345678901234567/)
+    assert.match(enrollment.answer, /GB82WEST12345698765432/)
     faq = '[FAQ]\nPregunta: Los cursos quedan grabados?\nRespuesta: Sí, el curso queda grabado y estará listo el lunes.'
     const combined = await get('¿Cuánto cuesta el curso Mesobotox, dónde pago y queda grabado?', [])
     assert.match(combined.answer, /Mesobotox.*\$595 MXN/)

@@ -99,6 +99,7 @@ test('new tagged syllabuses keep each course and its topics separate', () => {
   assert.equal(findExplicitCourseSyllabus(index, 'temario de pdrn salmón')?.topics, 'PDRN\nMecanismo de acción\nEvidencia clínica')
   assert.equal(findExplicitCourseSyllabus(index, 'temario de bótox inf y sup')?.topics, 'Toxina Botulínica\nAnatomía\nConclusiones')
   assert.equal(findExplicitCourseSyllabus(index, 'temario del curso hidrofacial')?.topics, 'TEMARIO TÉCNICO EN HIDRO-FACIAL\nIntroducción\nConclusiones')
+  assert.equal(findExplicitCourseSyllabus(index, 'cuáles son los temas que ven en el curso de Fibroblast técnica para verrugas y manchas con Plasma Pen')?.name, 'Fibroblast técnica para verrugas y manchas con Plasma Pen')
   const duplicate = createSearchIndex({ tenantId: 'ambiguous', documents: [{
     ...doc, content: `${taggedContent}\n[Temario]\n[Curso] Plasma Pen avanzado\n[TEMARIO_DEL_CURSO]\nOtro tema`,
   }] })
@@ -125,6 +126,24 @@ test('selects only the uniquely named syllabus, including misspellings', () => {
   assert.equal(findExplicitCourseSyllabus(index, 'temario de otro curso'), null)
   const duplicate = createSearchIndex({ tenantId: 'duplicate', documents: [doc, { ...doc, id: 'other' }] })
   assert.equal(findExplicitCourseSyllabus(duplicate, 'temario de fibroblast'), null)
+})
+
+test('the repository temario is explicitly linked to the Fibroblast course', () => {
+  const content = fs.readFileSync(path.resolve(process.cwd(), 'content', 'cursos.md'), 'utf8')
+  const index = createSearchIndex({ tenantId: 'repository-syllabus', documents: [{ ...doc, content }] })
+  const result = findExplicitCourseSyllabus(index, 'temas del curso de eliminación de verrugas y manchas con Fibroblast')
+  assert.equal(result?.name, 'Eliminación de verrugas y manchas con Fibroblast')
+  assert.match(result?.topics || '', /Plasma Pen/)
+  assert.match(result?.topics || '', /Eliminación de manchas/)
+
+  const legacyContent = content.replace(
+    /\[Temario\]\r?\n\[Curso\] Eliminación de verrugas y manchas con Fibroblast\r?\n\[TEMARIO_DEL_CURSO\]\r?\nTemario FIBROBLAST/,
+    'FIBROBLAST\n[Temario]\nTemario FIBROBLAST',
+  )
+  const legacyIndex = createSearchIndex({ tenantId: 'legacy-syllabus', documents: [{ ...doc, content: legacyContent }] })
+  const legacy = findExplicitCourseSyllabus(legacyIndex, 'temas del curso de eliminación de verrugas y manchas con Fibroblast')
+  assert.equal(legacy?.name, 'FIBROBLAST')
+  assert.match(legacy?.topics || '', /Eliminación de manchas/)
 })
 
 test('returns the complete documented syllabus without model or autocurator alterations', async () => {
@@ -168,7 +187,7 @@ test('returns the complete documented syllabus without model or autocurator alte
       { role: 'user' as const, content: 'Mas informacion técnica para verrugas y manchas con Plasma Pen online' },
       { role: 'assistant' as const, content: '**Fibroblast técnica para verrugas y manchas con Plasma Pen – modalidad online**\nDescripción: Técnica avanzada. Precio: $595 MXN.' },
     ]
-    for (const question of ['que temario tiene?', '¿Qué temario tiene ese curso?', '¿Y el temario?', 'temario de ese curso', 'que temas brinda?', '¿Qué temas incluye?', '¿qué temas ofrece el curso?']) {
+    for (const question of ['mas info', '¿más información?', 'que temario tiene?', '¿Qué temario tiene ese curso?', '¿Y el temario?', 'temario de ese curso', 'que temas brinda?', '¿Qué temas incluye?', '¿qué temas ofrece el curso?', '¿Cuáles son los temas que ven en el curso?', '¿Qué clases ven en el curso?']) {
       for (const autocuratorEnabled of [false, true]) {
         const followUp = await generateDbAgentAnswer({ tenantId, prompt: '', message: question, history }, { autocuratorEnabled })
         assert.equal(followUp.answer, result.answer)

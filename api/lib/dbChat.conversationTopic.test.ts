@@ -58,6 +58,9 @@ test('follow-ups use the most recent named item or ad without crossing a topic c
   const result = resolveConversationTopic(index, 'que horario tiene el curso', history)
   assert.equal(result?.kind, 'selected')
   if (result?.kind === 'selected') assert.match(result.card.fields.name, /Mesobotox/)
+  const personalQuestion = resolveConversationTopic(index, 'En caso de que mi piel es sca el botox no me seca mas la piel?', history)
+  assert.equal(personalQuestion?.kind, 'selected')
+  if (personalQuestion?.kind === 'selected') assert.match(personalQuestion.card.fields.name, /Mesobotox/)
   const productHistory = [...history, { role: 'user' as const, content: 'precio del producto Revofil' }]
   const product = resolveConversationTopic(index, 'cuánto cuesta el producto', productHistory)
   assert.equal(product?.kind, 'selected')
