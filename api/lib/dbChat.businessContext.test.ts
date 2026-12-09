@@ -28,6 +28,11 @@ test('a general services question includes the current business description alon
   assert.doesNotMatch(prompt, /Mesobotox|Lipoenzimas|Fibroblast|Toxina Botulínica|\$595/)
 })
 
+test('the system prompt distinguishes online course location from the business address', () => {
+  const prompt = buildSystemPrompt('', '[CURSO]\nNombre del curso: Python\nModalidad: Online\n[UBICACION]\nAv. Principal 123, Hermosillo.')
+  assert.match(prompt, /solo se ofrece online o en línea[\s\S]*no necesita desplazarse[\s\S]*infogeneral o FAQ[\s\S]*no una sede donde se imparte el curso/)
+})
+
 test('business descriptions remain isolated and general data is not added to specific catalog questions', () => {
   const makeIndex = (tenantId: string, description: string) => createSearchIndex({
     tenantId,

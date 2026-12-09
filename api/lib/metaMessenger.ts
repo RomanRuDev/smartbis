@@ -945,10 +945,7 @@ export async function adminSendMessage(
 // =========================
 export function buildOAuthLoginURL(tenantId: string, redirectFrontendSuccess = '/settings?meta=1'): string {
   const state = Buffer.from(JSON.stringify({ t: tenantId, n: crypto.randomBytes(6).toString('hex'), r: redirectFrontendSuccess })).toString('base64url')
-  // ads_management includes read access to ad accounts and ads. Meta may not
-  // expose ads_read for this app's current use case, so request the permission
-  // that is actually available and include its Page permission dependency.
-  const scope = 'pages_show_list,pages_messaging,pages_manage_metadata,pages_read_engagement,public_profile,ads_management'
+  const scope = 'pages_show_list,pages_messaging,pages_manage_metadata,public_profile'
   return `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth`
     + `?client_id=${encodeURIComponent(APP_ID)}`
     + `&redirect_uri=${encodeURIComponent(OAUTH_REDIRECT)}`
@@ -1008,6 +1005,23 @@ export async function listUserPages(longLivedUserToken: string): Promise<{ succe
     }
     if (!Array.isArray(data?.data)) {
       return { success: false, pages: [], error: 'Respuesta /me/accounts inválida.' }
+    }
+    if (data.data.length === 0) {
+      try {
+        const permissionsUrl = `${GRAPH_BASE}/me/permissions?access_token=${encodeURIComponent(longLivedUserToken)}`
+        const permissionsResponse = await fetch(permissionsUrl)
+        const permissions = await permissionsResponse.json() as any
+        if (permissionsResponse.ok && !permissions?.error && Array.isArray(permissions?.data)) {
+          const pagePermission = permissions.data.find((entry: any) => entry?.permission === 'pages_show_list')
+          if (pagePermission?.status !== 'granted') {
+            return {
+              success: false,
+              pages: [],
+              error: 'Facebook no concedió el permiso para mostrar tus páginas (pages_show_list). Vuelve a conectar Facebook y acepta el permiso de acceso a tus páginas.',
+            }
+          }
+        }
+      } catch {}
     }
     return { success: true, pages: data.data }
   } catch (e: any) {
