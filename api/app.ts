@@ -30,7 +30,6 @@ import { getWhatsAppStatus, notifyRegistration, sendWhatsAppTest, setWhatsAppRec
 import {
   adminSendMessage,
   buildOAuthLoginURL,
-  compareFacebookUserTokens,
   ensureTenantFacebookConnection,
   exchangeCodeForUserToken,
   exchangeLongLivedUserToken,
@@ -38,7 +37,6 @@ import {
   fetchCurrentPageAds,
   handleWebhookGet,
   handleWebhookPost,
-  inspectGranularPagePermissions,
   listChats,
   listUserPages,
   renewUserLongLivedToken,
@@ -723,7 +721,6 @@ app.get('/api/webhooks/facebook/oauth/callback', async (req: Request, res: Respo
       llt_ok?: '1'
       pages_error?: string
       pages_empty?: '1'
-      pages_diagnostic?: string
       tenantId?: string
     }
     let payload: Payload
@@ -750,11 +747,6 @@ app.get('/api/webhooks/facebook/oauth/callback', async (req: Request, res: Respo
           userLLExtendsAt: finalExpiry,
         })
         const pagesResult = await listUserPages(finalLLT)
-        console.log('[fb_oauth_callback] listUserPages result:', {
-          success: pagesResult.success,
-          count: Array.isArray(pagesResult.pages) ? pagesResult.pages.length : -1,
-          error: pagesResult.error || null,
-        })
         const pagesB64 = Buffer.from(JSON.stringify(pagesResult.pages || [])).toString('base64url')
         payload = {
           source: 'smartbis_fb_oauth',
@@ -762,13 +754,6 @@ app.get('/api/webhooks/facebook/oauth/callback', async (req: Request, res: Respo
           fbpages: pagesB64,
           llt_ok: '1',
           tenantId,
-        }
-        if (pagesResult.diagnostic) {
-          let tokenComparison: Awaited<ReturnType<typeof compareFacebookUserTokens>> | null = null
-          if (pagesResult.success && pagesResult.pages.length === 0 && short?.access_token) {
-            try { tokenComparison = await compareFacebookUserTokens(short.access_token, finalLLT) } catch {}
-          }
-          payload.pages_diagnostic = JSON.stringify({ ...pagesResult.diagnostic, tokenComparison })
         }
         if (!pagesResult.success) {
           payload.pages_error = String(pagesResult.error || 'Error consultando páginas').slice(0, 400)
@@ -876,25 +861,6 @@ app.get('/api/meta/oauth/url', requireAuth, csGuard(CS_ADMIN_ROLES), async (_req
   const user = res.locals.user as DbAuthUser
   const url = buildOAuthLoginURL(user.tenantId, '/settings?meta=1')
   res.status(200).json({ url })
-})
-
-app.post('/api/meta/pages/inspect', requireAuth, csGuard(CS_ADMIN_ROLES), async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const pageId = typeof req.body?.pageId === 'string' ? req.body.pageId.trim() : ''
-    if (!/^\d{1,32}$/.test(pageId)) {
-      res.status(400).json({ error: 'Ingresa un ID de página válido.' })
-      return
-    }
-    const user = res.locals.user as DbAuthUser
-    const cfg = await getTenantMetaConfig(user.tenantId)
-    if (!cfg.userLongLivedToken) {
-      res.status(409).json({ error: 'Conecta primero la cuenta de Facebook que deseas comprobar.' })
-      return
-    }
-    const permissions = await inspectGranularPagePermissions(cfg.userLongLivedToken, pageId)
-    res.setHeader('Cache-Control', 'no-store')
-    res.status(200).json({ permissions })
-  } catch (error) { next(error) }
 })
 
 // Reconsultar las páginas con el token de usuario que el callback OAuth ya
