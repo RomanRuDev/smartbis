@@ -156,11 +156,18 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
             : null
           const permissionsResult = ['unavailable', 'success', 'invalid_response', 'request_failed'].includes(diagnostic.permissionsResult)
             ? diagnostic.permissionsResult : 'unknown'
+          const granularPageCounts = diagnostic.granularPageCounts && typeof diagnostic.granularPageCounts === 'object'
+            ? Object.fromEntries(['pages_show_list', 'pages_messaging', 'pages_manage_metadata'].map((name) => {
+              const count = diagnostic.granularPageCounts[name]
+              return [name, Number.isInteger(count) && count >= 0 ? count : null]
+            }))
+            : null
           console.info('[Smartbis Facebook] Respuesta de Meta', {
             accountsHttpStatus: Number.isInteger(diagnostic.accountsHttpStatus) ? diagnostic.accountsHttpStatus : null,
             permissionsHttpStatus: Number.isInteger(diagnostic.permissionsHttpStatus) ? diagnostic.permissionsHttpStatus : null,
             permissionsResult,
             permissions,
+            granularPageCounts,
           })
         } catch {
           console.warn('[Smartbis Facebook] No se pudo leer el diagnostico de Meta')

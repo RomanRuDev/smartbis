@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildOAuthLoginURL, listUserPages } from './metaMessenger.js'
+import { buildOAuthLoginURL, listUserPages, summarizeGranularPageCounts } from './metaMessenger.js'
 
 test('solicita solo permisos aprobados para conectar Messenger', () => {
   const url = new URL(buildOAuthLoginURL('test-tenant'))
@@ -78,4 +78,15 @@ test('el diagnóstico no incluye tokens ni otros datos de la respuesta de Meta',
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test('resume autorizaciones por pagina sin incluir identificadores', () => {
+  const result = summarizeGranularPageCounts([
+    { scope: 'pages_show_list', target_ids: ['private-page-1', 'private-page-2'] },
+    { scope: 'pages_messaging', target_ids: [] },
+    { scope: 'pages_manage_metadata' },
+  ])
+  assert.deepEqual(result, { pages_show_list: 2, pages_messaging: 0, pages_manage_metadata: null })
+  assert.doesNotMatch(JSON.stringify(result), /private-page/)
+  assert.equal(summarizeGranularPageCounts(undefined), null)
 })
