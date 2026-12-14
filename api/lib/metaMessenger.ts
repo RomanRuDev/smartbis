@@ -1000,7 +1000,16 @@ type PageListDiagnostic = {
 type DirectResourceProbe = {
   checked: number
   truncated: boolean
-  results: Array<{ httpStatus: number | null; result: 'page_token' | 'no_page_token' | 'api_error' | 'request_failed'; errorCode: number | null }>
+  results: Array<{ httpStatus: number | null; result: 'page_token' | 'no_page_token' | 'api_error' | 'request_failed'; errorCode: number | null; errorSubcode: number | null; errorCategory: 'unsupported_object_or_access' | 'unknown_field' | 'permission' | 'invalid_parameter' | 'other' | null }>
+}
+
+function categorizeGraphError(message: unknown): NonNullable<DirectResourceProbe['results'][number]['errorCategory']> {
+  if (typeof message !== 'string') return 'other'
+  if (/unsupported (?:get|post) request|object.*(?:does not exist|cannot be loaded)/i.test(message)) return 'unsupported_object_or_access'
+  if (/nonexisting field|non-existent field|unknown field|tried accessing.*field/i.test(message)) return 'unknown_field'
+  if (/permission|not authorized|not authorised/i.test(message)) return 'permission'
+  if (/invalid parameter/i.test(message)) return 'invalid_parameter'
+  return 'other'
 }
 
 function commonGranularResourceIds(granularScopes: unknown): string[] | null {
@@ -1033,12 +1042,12 @@ export async function probeCommonGranularResources(granularScopes: unknown, user
       const response = await fetch(url, { signal: AbortSignal.timeout(8000) })
       const data = await response.json() as any
       if (!response.ok || data?.error) {
-        return { httpStatus: response.status, result: 'api_error' as const, errorCode: Number.isInteger(data?.error?.code) ? data.error.code : null }
+        return { httpStatus: response.status, result: 'api_error' as const, errorCode: Number.isInteger(data?.error?.code) ? data.error.code : null, errorSubcode: Number.isInteger(data?.error?.error_subcode) ? data.error.error_subcode : null, errorCategory: categorizeGraphError(data?.error?.message) }
       }
       const hasPageToken = String(data?.id || '') === id && typeof data?.access_token === 'string' && data.access_token.length > 0
-      return { httpStatus: response.status, result: hasPageToken ? 'page_token' as const : 'no_page_token' as const, errorCode: null }
+      return { httpStatus: response.status, result: hasPageToken ? 'page_token' as const : 'no_page_token' as const, errorCode: null, errorSubcode: null, errorCategory: null }
     } catch {
-      return { httpStatus: null, result: 'request_failed' as const, errorCode: null }
+      return { httpStatus: null, result: 'request_failed' as const, errorCode: null, errorSubcode: null, errorCategory: null }
     }
   }))
   return { checked: results.length, truncated: ids.length > selectedIds.length, results }
