@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildOAuthLoginURL, listUserPages, summarizeGranularPageCounts } from './metaMessenger.js'
+import { buildOAuthLoginURL, hasCommonGranularResource, listUserPages, summarizeGranularPageCounts } from './metaMessenger.js'
 
 test('solicita solo permisos aprobados para conectar Messenger', () => {
   const url = new URL(buildOAuthLoginURL('test-tenant'))
@@ -91,6 +91,20 @@ test('resume autorizaciones por pagina sin incluir identificadores', () => {
   assert.deepEqual(result, { pages_show_list: 2, pages_messaging: 0, pages_manage_metadata: null })
   assert.doesNotMatch(JSON.stringify(result), /private-page/)
   assert.equal(summarizeGranularPageCounts(undefined), null)
+})
+
+test('compara recursos granulares sin devolver identificadores', () => {
+  const scopes = [
+    { scope: 'pages_show_list', target_ids: ['private-page-1', 'private-page-2'] },
+    { scope: 'pages_messaging', target_ids: ['private-page-2'] },
+    { scope: 'pages_manage_metadata', target_ids: ['private-page-2'] },
+  ]
+  assert.equal(hasCommonGranularResource(scopes), true)
+  assert.equal(hasCommonGranularResource([scopes[0], scopes[1], { scope: 'pages_manage_metadata', target_ids: ['private-page-3'] }]), false)
+  assert.equal(hasCommonGranularResource([scopes[0], scopes[1], { scope: 'pages_manage_metadata', target_ids: [] }]), false)
+  assert.equal(hasCommonGranularResource(scopes.slice(0, 2)), null)
+  assert.equal(hasCommonGranularResource([scopes[0], scopes[1], { scope: 'pages_manage_metadata', target_ids: [null] }]), null)
+  assert.equal(hasCommonGranularResource([...scopes, scopes[0]]), null)
 })
 
 test('recupera páginas con campos mínimos si la consulta completa está vacía', async () => {

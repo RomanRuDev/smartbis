@@ -993,6 +993,20 @@ type PageListDiagnostic = {
   permissionsResult: 'unavailable' | 'success' | 'invalid_response' | 'request_failed'
   permissions: Record<string, 'granted' | 'declined' | 'expired' | 'not_returned'> | null
   granularPageCounts: Record<string, number | null> | null
+  granularCommonResource: boolean | null
+}
+
+export function hasCommonGranularResource(granularScopes: unknown): boolean | null {
+  if (!Array.isArray(granularScopes)) return null
+  const targets = ['pages_show_list', 'pages_messaging', 'pages_manage_metadata'].map((name) => {
+    const scopes = granularScopes.filter((entry: any) => entry?.scope === name)
+    if (scopes.length !== 1 || !Array.isArray(scopes[0]?.target_ids)) return null
+    const ids = scopes[0].target_ids
+    return ids.every((id: unknown) => typeof id === 'string' && id.length > 0) ? new Set<string>(ids) : null
+  })
+  if (targets.some((ids) => ids === null)) return null
+  const [pages, messaging, metadata] = targets as Set<string>[]
+  return Array.from(pages).some((id) => messaging.has(id) && metadata.has(id))
 }
 
 export function summarizeGranularPageCounts(granularScopes: unknown): Record<string, number | null> | null {
@@ -1046,6 +1060,7 @@ export async function listUserPages(longLivedUserToken: string): Promise<{ succe
         permissionsResult: 'unavailable',
         permissions: null,
         granularPageCounts: null,
+        granularCommonResource: null,
       }
       try {
         const permissionsUrl = `${GRAPH_BASE}/me/permissions?access_token=${encodeURIComponent(longLivedUserToken)}`
@@ -1075,7 +1090,9 @@ export async function listUserPages(longLivedUserToken: string): Promise<{ succe
       } catch {
         diagnostic.permissionsResult = 'request_failed'
       }
-      diagnostic.granularPageCounts = (await debugAccessToken(longLivedUserToken))?.granularPageCounts ?? null
+      const tokenInfo = await debugAccessToken(longLivedUserToken)
+      diagnostic.granularPageCounts = tokenInfo?.granularPageCounts ?? null
+      diagnostic.granularCommonResource = tokenInfo?.granularCommonResource ?? null
       return { success: true, pages: data.data, diagnostic }
     }
     return { success: true, pages: data.data }
@@ -1106,6 +1123,7 @@ type DebugTokenInfo = {
   scopes?: string[]
   granterScopes?: string[]
   granularPageCounts?: Record<string, number | null> | null
+  granularCommonResource?: boolean | null
   error?: string
 }
 
@@ -1154,6 +1172,7 @@ export async function debugAccessToken(accessToken: string): Promise<DebugTokenI
       scopes: Array.isArray(d.scopes) ? d.scopes : [],
       granterScopes: Array.isArray(d.granted_scopes) ? d.granted_scopes : [],
       granularPageCounts: summarizeGranularPageCounts(d.granular_scopes),
+      granularCommonResource: hasCommonGranularResource(d.granular_scopes),
     })
   } catch {
     return remember(null, 60_000)
