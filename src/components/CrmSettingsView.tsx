@@ -178,6 +178,13 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
                 errorCode: Number.isInteger(entry?.errorCode) ? entry.errorCode : null,
                 errorSubcode: Number.isInteger(entry?.errorSubcode) ? entry.errorSubcode : null,
                 errorCategory: ['unsupported_object_or_access', 'unknown_field', 'permission', 'invalid_parameter', 'other'].includes(entry?.errorCategory) ? entry.errorCategory : null,
+                traceId: typeof entry?.traceId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(entry.traceId) ? entry.traceId : null,
+                identityProbe: entry?.identityProbe && typeof entry.identityProbe === 'object' ? {
+                  httpStatus: Number.isInteger(entry.identityProbe.httpStatus) ? entry.identityProbe.httpStatus : null,
+                  idMatches: typeof entry.identityProbe.idMatches === 'boolean' ? entry.identityProbe.idMatches : null,
+                  errorCode: Number.isInteger(entry.identityProbe.errorCode) ? entry.identityProbe.errorCode : null,
+                  traceId: typeof entry.identityProbe.traceId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(entry.identityProbe.traceId) ? entry.identityProbe.traceId : null,
+                } : null,
               })),
             }
             : null
