@@ -990,6 +990,15 @@ type PageListDiagnostic = {
   permissionsHttpStatus: number | null
   permissionsResult: 'unavailable' | 'success' | 'invalid_response' | 'request_failed'
   permissions: Record<string, 'granted' | 'declined' | 'expired' | 'not_returned'> | null
+  granularPageCounts: Record<string, number | null> | null
+}
+
+export function summarizeGranularPageCounts(granularScopes: unknown): Record<string, number | null> | null {
+  if (!Array.isArray(granularScopes)) return null
+  return Object.fromEntries(['pages_show_list', 'pages_messaging', 'pages_manage_metadata'].map((name) => {
+    const scope = granularScopes.find((entry: any) => entry?.scope === name)
+    return [name, Array.isArray(scope?.target_ids) ? scope.target_ids.length : null]
+  }))
 }
 
 export async function listUserPages(longLivedUserToken: string): Promise<{ success: boolean; pages: any[]; error?: string; diagnostic?: PageListDiagnostic }> {
@@ -1019,6 +1028,7 @@ export async function listUserPages(longLivedUserToken: string): Promise<{ succe
         permissionsHttpStatus: null,
         permissionsResult: 'unavailable',
         permissions: null,
+        granularPageCounts: null,
       }
       try {
         const permissionsUrl = `${GRAPH_BASE}/me/permissions?access_token=${encodeURIComponent(longLivedUserToken)}`
@@ -1048,6 +1058,7 @@ export async function listUserPages(longLivedUserToken: string): Promise<{ succe
       } catch {
         diagnostic.permissionsResult = 'request_failed'
       }
+      diagnostic.granularPageCounts = (await debugAccessToken(longLivedUserToken))?.granularPageCounts ?? null
       return { success: true, pages: data.data, diagnostic }
     }
     return { success: true, pages: data.data }
@@ -1077,6 +1088,7 @@ type DebugTokenInfo = {
   expires_at?: number
   scopes?: string[]
   granterScopes?: string[]
+  granularPageCounts?: Record<string, number | null> | null
   error?: string
 }
 
@@ -1124,6 +1136,7 @@ export async function debugAccessToken(accessToken: string): Promise<DebugTokenI
       expires_at: typeof d.expires_at === 'number' ? d.expires_at : undefined,
       scopes: Array.isArray(d.scopes) ? d.scopes : [],
       granterScopes: Array.isArray(d.granted_scopes) ? d.granted_scopes : [],
+      granularPageCounts: summarizeGranularPageCounts(d.granular_scopes),
     })
   } catch {
     return remember(null, 60_000)
