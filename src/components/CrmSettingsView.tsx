@@ -40,7 +40,7 @@ type CrmSettingsViewProps = {
 // Facebook returned no Pages: the Page was not ticked in its window, or the
 // profile has no Facebook access to it (a personal profile cannot be connected)
 const NO_PAGES_MESSAGE =
-  '⚠️ Facebook no devolvió ninguna página. Asegúrate de iniciar sesión con el perfil que administra la página y seleccionarla al autorizar Smartbis. ' +
+  '⚠️ Facebook no devolvió ninguna página. Smartbis se conecta unicamente a una página de Facebook de tu negocio, no a un perfil personal. Asegúrate de iniciar sesión con el perfil que administra la página y seleccionarla al autorizar Smartbis. ' +
   'Si el problema continúa, entra en Configuración del negocio → Personas, busca tu usuario y verifica que tenga acceso de administrador con control total. ' +
   'En el menú de tres puntos, selecciona “Asignar activos”, elige la página que deseas conectar, habilita todas las opciones de acceso disponibles para ella, pulsa “Asignar” y guarda los cambios. ' +
   'Después, vuelve a intentar conectar Facebook con ese usuario.'
