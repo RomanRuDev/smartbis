@@ -41,13 +41,6 @@ export function resolveApiUrl(path: string) {
   return `${base}${path}`
 }
 
-export function inspectFacebookPagePermissions(pageId: string) {
-  return requestJson<{ permissions: Record<string, boolean | null> | null }>('/api/meta/pages/inspect', {
-    method: 'POST',
-    body: { pageId },
-  })
-}
-
 type RequestOptions = {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
   body?: unknown
