@@ -36,6 +36,8 @@ test('mantiene la lista vacía cuando el permiso fue concedido o no se puede ver
       assert.equal(result.success, true)
       assert.deepEqual(result.pages, [])
       assert.equal(result.diagnostic?.accountsHttpStatus, 200)
+      assert.equal(result.diagnostic?.minimalAccountsHttpStatus, 200)
+      assert.equal(result.diagnostic?.minimalAccountsResult, 'empty')
       assert.equal(result.diagnostic?.permissionsHttpStatus, permissions.status)
       assert.equal(result.diagnostic?.permissionsResult, permissions.ok ? 'success' : 'invalid_response')
     }
@@ -89,4 +91,41 @@ test('resume autorizaciones por pagina sin incluir identificadores', () => {
   assert.deepEqual(result, { pages_show_list: 2, pages_messaging: 0, pages_manage_metadata: null })
   assert.doesNotMatch(JSON.stringify(result), /private-page/)
   assert.equal(summarizeGranularPageCounts(undefined), null)
+})
+
+test('recupera páginas con campos mínimos si la consulta completa está vacía', async () => {
+  const originalFetch = globalThis.fetch
+  const fields: string[] = []
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input))
+    fields.push(url.searchParams.get('fields') || '')
+    return Response.json({ data: fields.length === 1 ? [] : [{ id: 'page-id', name: 'Page', access_token: 'page-token' }] })
+  }
+  try {
+    const result = await listUserPages('test-token')
+    assert.equal(result.success, true)
+    assert.equal(result.pages[0].id, 'page-id')
+    assert.deepEqual(fields, ['id,name,access_token,category,cover,picture{url}', 'id,name,access_token'])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('no conecta una respuesta mínima sin token de página', async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input))
+    if (url.pathname.endsWith('/me/accounts')) {
+      return Response.json({ data: url.searchParams.get('fields') === 'id,name,access_token' ? [{ id: 'page-id', name: 'Page' }] : [] })
+    }
+    return Response.json({ data: [{ permission: 'pages_show_list', status: 'granted' }] })
+  }
+  try {
+    const result = await listUserPages('test-token')
+    assert.equal(result.success, true)
+    assert.deepEqual(result.pages, [])
+    assert.equal(result.diagnostic?.minimalAccountsResult, 'invalid_response')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
