@@ -171,6 +171,8 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
                 httpStatus: Number.isInteger(entry?.httpStatus) ? entry.httpStatus : null,
                 result: ['page_token', 'no_page_token', 'api_error', 'request_failed'].includes(entry?.result) ? entry.result : 'unknown',
                 errorCode: Number.isInteger(entry?.errorCode) ? entry.errorCode : null,
+                errorSubcode: Number.isInteger(entry?.errorSubcode) ? entry.errorSubcode : null,
+                errorCategory: ['unsupported_object_or_access', 'unknown_field', 'permission', 'invalid_parameter', 'other'].includes(entry?.errorCategory) ? entry.errorCategory : null,
               })),
             }
             : null

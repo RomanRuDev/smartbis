@@ -151,7 +151,7 @@ test('consulta directamente recursos comunes sin exponer IDs ni tokens', async (
     const url = new URL(String(input))
     assert.equal(url.searchParams.get('fields'), 'id,name,access_token')
     if (url.pathname.endsWith('/12345')) return Response.json({ id: '12345', name: 'Private page', access_token: 'secret-page-token' })
-    return Response.json({ error: { code: 200, message: 'private error' } }, { status: 403 })
+    return Response.json({ error: { code: 100, error_subcode: 33, message: 'Unsupported get request. Object with ID 67890 cannot be loaded due to missing permissions. secret-user-token' } }, { status: 400 })
   }
   try {
     const result = await probeCommonGranularResources(scopes, 'secret-user-token')
@@ -159,8 +159,8 @@ test('consulta directamente recursos comunes sin exponer IDs ni tokens', async (
       checked: 2,
       truncated: false,
       results: [
-        { httpStatus: 200, result: 'page_token', errorCode: null },
-        { httpStatus: 403, result: 'api_error', errorCode: 200 },
+        { httpStatus: 200, result: 'page_token', errorCode: null, errorSubcode: null, errorCategory: null },
+        { httpStatus: 400, result: 'api_error', errorCode: 100, errorSubcode: 33, errorCategory: 'unsupported_object_or_access' },
       ],
     })
     assert.doesNotMatch(JSON.stringify(result), /12345|67890|secret|Private page|private error/)
