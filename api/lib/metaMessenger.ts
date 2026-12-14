@@ -1000,7 +1000,7 @@ type PageListDiagnostic = {
 type DirectResourceProbe = {
   checked: number
   truncated: boolean
-  results: Array<{ httpStatus: number | null; result: 'page_token' | 'no_page_token' | 'api_error' | 'request_failed'; errorCode: number | null; errorSubcode: number | null; errorCategory: 'unsupported_object_or_access' | 'unknown_field' | 'permission' | 'invalid_parameter' | 'other' | null }>
+  results: Array<{ httpStatus: number | null; result: 'page_token' | 'no_page_token' | 'api_error' | 'request_failed'; errorCode: number | null; errorSubcode: number | null; errorCategory: 'unsupported_object_or_access' | 'unknown_field' | 'permission' | 'invalid_parameter' | 'other' | null; traceId: string | null; identityProbe: { httpStatus: number | null; idMatches: boolean | null; errorCode: number | null; traceId: string | null } | null }>
 }
 
 function categorizeGraphError(message: unknown): NonNullable<DirectResourceProbe['results'][number]['errorCategory']> {
@@ -1061,6 +1061,7 @@ export async function probeCommonGranularResources(granularScopes: unknown, user
   if (!ids || ids.some((id) => !/^\d+$/.test(id))) return null
   const selectedIds = ids.slice(0, 3)
   const results: DirectResourceProbe['results'] = await Promise.all(selectedIds.map(async (id) => {
+    const traceId = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value) && value !== id && value !== userToken && value !== APP_SECRET ? value : null
     try {
       const url = new URL(`${GRAPH_BASE}/${id}`)
       url.searchParams.set('fields', 'id,name,access_token')
@@ -1068,12 +1069,28 @@ export async function probeCommonGranularResources(granularScopes: unknown, user
       const response = await fetch(url, { signal: AbortSignal.timeout(8000) })
       const data = await response.json() as any
       if (!response.ok || data?.error) {
-        return { httpStatus: response.status, result: 'api_error' as const, errorCode: Number.isInteger(data?.error?.code) ? data.error.code : null, errorSubcode: Number.isInteger(data?.error?.error_subcode) ? data.error.error_subcode : null, errorCategory: categorizeGraphError(data?.error?.message) }
+        let identityProbe: DirectResourceProbe['results'][number]['identityProbe'] = null
+        try {
+          const identityUrl = new URL(`${GRAPH_BASE}/${id}`)
+          identityUrl.searchParams.set('fields', 'id,name')
+          identityUrl.searchParams.set('access_token', userToken)
+          const identityResponse = await fetch(identityUrl, { signal: AbortSignal.timeout(8000) })
+          const identityData = await identityResponse.json() as any
+          identityProbe = {
+            httpStatus: identityResponse.status,
+            idMatches: identityResponse.ok && !identityData?.error ? String(identityData?.id || '') === id : null,
+            errorCode: Number.isInteger(identityData?.error?.code) ? identityData.error.code : null,
+            traceId: traceId(identityData?.error?.fbtrace_id),
+          }
+        } catch {
+          identityProbe = { httpStatus: null, idMatches: null, errorCode: null, traceId: null }
+        }
+        return { httpStatus: response.status, result: 'api_error' as const, errorCode: Number.isInteger(data?.error?.code) ? data.error.code : null, errorSubcode: Number.isInteger(data?.error?.error_subcode) ? data.error.error_subcode : null, errorCategory: categorizeGraphError(data?.error?.message), traceId: traceId(data?.error?.fbtrace_id), identityProbe }
       }
       const hasPageToken = String(data?.id || '') === id && typeof data?.access_token === 'string' && data.access_token.length > 0
-      return { httpStatus: response.status, result: hasPageToken ? 'page_token' as const : 'no_page_token' as const, errorCode: null, errorSubcode: null, errorCategory: null }
+      return { httpStatus: response.status, result: hasPageToken ? 'page_token' as const : 'no_page_token' as const, errorCode: null, errorSubcode: null, errorCategory: null, traceId: null, identityProbe: null }
     } catch {
-      return { httpStatus: null, result: 'request_failed' as const, errorCode: null, errorSubcode: null, errorCategory: null }
+      return { httpStatus: null, result: 'request_failed' as const, errorCode: null, errorSubcode: null, errorCategory: null, traceId: null, identityProbe: null }
     }
   }))
   return { checked: results.length, truncated: ids.length > selectedIds.length, results }
