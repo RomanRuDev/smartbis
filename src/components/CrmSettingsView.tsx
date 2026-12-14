@@ -164,6 +164,8 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
             : null
           console.info('[Smartbis Facebook] Respuesta de Meta', {
             accountsHttpStatus: Number.isInteger(diagnostic.accountsHttpStatus) ? diagnostic.accountsHttpStatus : null,
+            minimalAccountsHttpStatus: Number.isInteger(diagnostic.minimalAccountsHttpStatus) ? diagnostic.minimalAccountsHttpStatus : null,
+            minimalAccountsResult: ['empty', 'invalid_response', 'request_failed'].includes(diagnostic.minimalAccountsResult) ? diagnostic.minimalAccountsResult : 'unknown',
             permissionsHttpStatus: Number.isInteger(diagnostic.permissionsHttpStatus) ? diagnostic.permissionsHttpStatus : null,
             permissionsResult,
             permissions,

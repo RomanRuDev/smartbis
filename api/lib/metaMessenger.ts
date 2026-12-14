@@ -987,6 +987,8 @@ export async function exchangeLongLivedUserToken(shortLivedToken: string): Promi
 
 type PageListDiagnostic = {
   accountsHttpStatus: number
+  minimalAccountsHttpStatus: number | null
+  minimalAccountsResult: 'empty' | 'invalid_response' | 'request_failed'
   permissionsHttpStatus: number | null
   permissionsResult: 'unavailable' | 'success' | 'invalid_response' | 'request_failed'
   permissions: Record<string, 'granted' | 'declined' | 'expired' | 'not_returned'> | null
@@ -1023,8 +1025,23 @@ export async function listUserPages(longLivedUserToken: string): Promise<{ succe
       return { success: false, pages: [], error: 'Respuesta /me/accounts inválida.' }
     }
     if (data.data.length === 0) {
+      let minimalAccountsHttpStatus: number | null = null
+      let minimalAccountsResult: PageListDiagnostic['minimalAccountsResult'] = 'request_failed'
+      try {
+        const minimalUrl = `${GRAPH_BASE}/me/accounts?fields=id,name,access_token&access_token=${encodeURIComponent(longLivedUserToken)}`
+        const minimalResponse = await fetch(minimalUrl)
+        minimalAccountsHttpStatus = minimalResponse.status
+        const minimalData = await minimalResponse.json() as any
+        if (minimalResponse.ok && !minimalData?.error && Array.isArray(minimalData?.data) && minimalData.data.length > 0 && minimalData.data.every((page: any) => page?.id && page?.name && page?.access_token)) {
+          return { success: true, pages: minimalData.data }
+        }
+        minimalAccountsResult = minimalResponse.ok && !minimalData?.error && Array.isArray(minimalData?.data) && minimalData.data.length === 0
+          ? 'empty' : 'invalid_response'
+      } catch {}
       const diagnostic: PageListDiagnostic = {
         accountsHttpStatus: r.status,
+        minimalAccountsHttpStatus,
+        minimalAccountsResult,
         permissionsHttpStatus: null,
         permissionsResult: 'unavailable',
         permissions: null,
