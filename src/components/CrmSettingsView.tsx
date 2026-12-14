@@ -111,7 +111,8 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
       error?: string | null
       pages_error?: string | null
       pages_empty?: string | null
-    }) => {
+      pages_diagnostic?: string | null
+    }, source: 'popup' | 'redirect') => {
       if (!mounted) return
       const pagesB64 = raw.fbpages || raw.pages || null
       const lltOk = raw.llt_ok || null
@@ -119,6 +120,52 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
       const selOk = raw.sel_ok || null
       const pagesErr = raw.pages_error ? decodeURIComponent(String(raw.pages_error)) : null
       const pagesEmpty = raw.pages_empty === '1'
+
+      if (pagesB64 || lltOk || stateSaved || selOk || raw.error || pagesErr || pagesEmpty) {
+        let pageCount: number | null = null
+        let pageListDecodeFailed = false
+        if (pagesB64) {
+          try {
+            const pages = decodeBase64urlJson<unknown>(pagesB64)
+            if (Array.isArray(pages)) pageCount = pages.length
+            else pageListDecodeFailed = true
+          } catch {
+            pageListDecodeFailed = true
+          }
+        }
+        console.info('[Smartbis Facebook] Resultado de autorizacion', {
+          source,
+          userTokenReceived: lltOk === '1',
+          pageCount,
+          pagesEmpty,
+          pageListDecodeFailed,
+          oauthError: Boolean(raw.error),
+          pageQueryError: Boolean(pagesErr),
+          pageAlreadyLinked: stateSaved === '1' || selOk === '1',
+        })
+      }
+      if (raw.pages_diagnostic) {
+        try {
+          const diagnostic = JSON.parse(decodeURIComponent(raw.pages_diagnostic))
+          const allowedStatuses = ['granted', 'declined', 'expired', 'not_returned']
+          const permissions = diagnostic.permissions && typeof diagnostic.permissions === 'object'
+            ? Object.fromEntries(['pages_show_list', 'pages_messaging', 'pages_manage_metadata', 'public_profile'].map((name) => [
+              name,
+              allowedStatuses.includes(diagnostic.permissions[name]) ? diagnostic.permissions[name] : 'unknown',
+            ]))
+            : null
+          const permissionsResult = ['unavailable', 'success', 'invalid_response', 'request_failed'].includes(diagnostic.permissionsResult)
+            ? diagnostic.permissionsResult : 'unknown'
+          console.info('[Smartbis Facebook] Respuesta de Meta', {
+            accountsHttpStatus: Number.isInteger(diagnostic.accountsHttpStatus) ? diagnostic.accountsHttpStatus : null,
+            permissionsHttpStatus: Number.isInteger(diagnostic.permissionsHttpStatus) ? diagnostic.permissionsHttpStatus : null,
+            permissionsResult,
+            permissions,
+          })
+        } catch {
+          console.warn('[Smartbis Facebook] No se pudo leer el diagnostico de Meta')
+        }
+      }
 
       if (stateSaved === '1' || selOk === '1') {
         setLastSaved({ ok: true, text: 'Página conectada.' })
@@ -168,6 +215,7 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
                   pageName: only.name,
                   pageAccessToken: only.access_token,
                 })
+                console.info('[Smartbis Facebook] Conexion de pagina', { success: r.success, webhookSubscribed: r.subscribed })
                 setLastSaved({
                   ok: r.success,
                   text: r.success
@@ -183,6 +231,7 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
                   window.history.replaceState({}, '', u.toString())
                 }
               } catch (e: any) {
+                console.warn('[Smartbis Facebook] Error al conectar la pagina')
                 setLastSaved({ ok: false, text: e?.message || 'Error al guardar.' })
               } finally {
                 setLoadingSave(false)
@@ -221,7 +270,8 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
       error: q.get('error'),
       pages_error: q.get('pages_error'),
       pages_empty: q.get('pages_empty'),
-    })
+      pages_diagnostic: q.get('pages_diagnostic'),
+    }, 'redirect')
     const url = new URL(window.location.href)
     const hadQuery =
       url.searchParams.has('fbpages') ||
@@ -231,7 +281,8 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
       url.searchParams.has('error') ||
       url.searchParams.has('sel_ok') ||
       url.searchParams.has('pages_error') ||
-      url.searchParams.has('pages_empty')
+      url.searchParams.has('pages_empty') ||
+      url.searchParams.has('pages_diagnostic')
     if (hadQuery) {
       url.searchParams.delete('fbpages')
       url.searchParams.delete('pages')
@@ -241,6 +292,7 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
       url.searchParams.delete('sel_ok')
       url.searchParams.delete('pages_error')
       url.searchParams.delete('pages_empty')
+      url.searchParams.delete('pages_diagnostic')
       window.history.replaceState({}, '', url.toString())
     }
 
@@ -257,7 +309,8 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
         error: d.error || null,
         pages_error: d.pages_error || null,
         pages_empty: d.pages_empty || null,
-      })
+        pages_diagnostic: typeof d.pages_diagnostic === 'string' ? d.pages_diagnostic : null,
+      }, 'popup')
     }
     window.addEventListener('message', onMessage)
     return () => {
@@ -278,12 +331,14 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
     setLoadingLoginUrl(true)
     try {
       const url = await onGetOAuthUrl()
-      window.open(
+      const popup = window.open(
         url,
         'smartbis_fb_oauth_popup',
         'width=880,height=760,resizable=yes,scrollbars=yes,status=no,menubar=no,toolbar=no',
       )
+      console.info('[Smartbis Facebook] Ventana de autorizacion', { opened: Boolean(popup) })
     } catch (e: any) {
+      console.warn('[Smartbis Facebook] Error al iniciar la autorizacion')
       setLastSaved({ ok: false, text: e?.message || 'No se pudo iniciar la conexión con Facebook.' })
     } finally {
       setLoadingLoginUrl(false)
@@ -453,6 +508,7 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
                             pageName: p.name,
                             pageAccessToken: p.access_token,
                           })
+                          console.info('[Smartbis Facebook] Conexion de pagina', { success: r.success, webhookSubscribed: r.subscribed })
                           setLastSaved({
                             ok: r.success,
                             text: r.success
@@ -468,6 +524,7 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
                             window.history.replaceState({}, '', u.toString())
                           }
                         } catch (e: any) {
+                          console.warn('[Smartbis Facebook] Error al conectar la pagina')
                           setLastSaved({ ok: false, text: e?.message || 'Error al guardar.' })
                         } finally {
                           setLoadingSave(false)

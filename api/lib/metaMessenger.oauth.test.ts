@@ -21,6 +21,7 @@ test('identifica la falta del permiso de páginas cuando Facebook devuelve una l
     const result = await listUserPages('test-token')
     assert.equal(result.success, false)
     assert.match(result.error || '', /pages_show_list/)
+    assert.equal(result.diagnostic?.permissions?.pages_show_list, 'declined')
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -31,7 +32,12 @@ test('mantiene la lista vacía cuando el permiso fue concedido o no se puede ver
   try {
     for (const permissions of [Response.json({ data: [{ permission: 'pages_show_list', status: 'granted' }] }), Response.json({ error: {} }, { status: 500 })]) {
       globalThis.fetch = async (input) => String(input).includes('/me/accounts?') ? Response.json({ data: [] }) : permissions
-      assert.deepEqual(await listUserPages('test-token'), { success: true, pages: [] })
+      const result = await listUserPages('test-token')
+      assert.equal(result.success, true)
+      assert.deepEqual(result.pages, [])
+      assert.equal(result.diagnostic?.accountsHttpStatus, 200)
+      assert.equal(result.diagnostic?.permissionsHttpStatus, permissions.status)
+      assert.equal(result.diagnostic?.permissionsResult, permissions.ok ? 'success' : 'invalid_response')
     }
   } finally {
     globalThis.fetch = originalFetch
@@ -50,6 +56,25 @@ test('devuelve las páginas sin consultar permisos adicionales', async () => {
     assert.equal(result.success, true)
     assert.equal(result.pages[0].id, 'page-id')
     assert.equal(requests, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('el diagnóstico no incluye tokens ni otros datos de la respuesta de Meta', async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (input) => String(input).includes('/me/accounts?')
+    ? Response.json({ data: [], access_token: 'secret-page-token' })
+    : Response.json({ data: [{ permission: 'pages_show_list', status: 'granted', access_token: 'secret-user-token' }, { permission: 'other_permission', status: 'granted' }] })
+  try {
+    const result = await listUserPages('test-token')
+    assert.deepEqual(result.diagnostic?.permissions, {
+      pages_show_list: 'granted',
+      pages_messaging: 'not_returned',
+      pages_manage_metadata: 'not_returned',
+      public_profile: 'not_returned',
+    })
+    assert.doesNotMatch(JSON.stringify(result.diagnostic), /secret|other_permission|test-token/)
   } finally {
     globalThis.fetch = originalFetch
   }
