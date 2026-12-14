@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { shouldShowConnectPage } from '@/lib/metaPageSelection'
+import { inspectFacebookPagePermissions } from '@/lib/api'
 import type { MetaBotState, MetaStatusResponse } from '@/lib/api'
 
 type CrmSettingsViewProps = {
@@ -83,6 +84,10 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
   const [retryingPages, setRetryingPages] = useState(false)
   const [syncingAds, setSyncingAds] = useState(false)
   const [adsSyncStatus, setAdsSyncStatus] = useState<{ ok: boolean; text: string } | null>(null)
+  const [diagnosticPageId, setDiagnosticPageId] = useState('')
+  const [checkingPagePermissions, setCheckingPagePermissions] = useState(false)
+  const [pagePermissionsResult, setPagePermissionsResult] = useState<Record<string, boolean | null> | null>(null)
+  const [pagePermissionsError, setPagePermissionsError] = useState('')
 
   const callbacksRef = useRef({ onLinkManual, onRefresh, onSetState })
   callbacksRef.current = { onLinkManual, onRefresh, onSetState }
@@ -575,6 +580,49 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
                 {loadingLoginUrl ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
                 {fbPagesFetched && fbPagesFetched.length > 0 ? 'Volver a iniciar sesión con Facebook' : 'Iniciar sesión con Facebook'}
               </button>
+              <details className="border-t border-[#255078] pt-3 text-sm text-slate-300">
+                <summary className="cursor-pointer text-xs font-semibold">Diagnóstico de página</summary>
+                <form className="mt-3 flex flex-wrap gap-2" onSubmit={(event) => {
+                  event.preventDefault()
+                  setCheckingPagePermissions(true)
+                  setPagePermissionsResult(null)
+                  setPagePermissionsError('')
+                  void inspectFacebookPagePermissions(diagnosticPageId.trim())
+                    .then(({ permissions }) => {
+                      if (!permissions) {
+                        setPagePermissionsError('Meta no proporcionó información suficiente para comprobar la página.')
+                        return
+                      }
+                      setPagePermissionsResult(permissions)
+                      console.info('[Smartbis Facebook] Permisos de la pagina solicitada', permissions)
+                    })
+                    .catch((error: unknown) => setPagePermissionsError(error instanceof Error ? error.message : 'No se pudo comprobar la página.'))
+                    .finally(() => setCheckingPagePermissions(false))
+                }}>
+                  <label htmlFor="facebook-diagnostic-page-id" className="w-full text-xs">ID de la página</label>
+                  <input
+                    id="facebook-diagnostic-page-id"
+                    className="min-w-0 flex-1 rounded border border-[#255078] bg-[#0b2945] px-3 py-2 text-sm text-white"
+                    inputMode="numeric"
+                    pattern="[0-9]{1,32}"
+                    maxLength={32}
+                    required
+                    value={diagnosticPageId}
+                    onChange={(event) => setDiagnosticPageId(event.target.value)}
+                  />
+                  <button type="submit" disabled={checkingPagePermissions} className="rounded bg-[#1090D0] px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
+                    {checkingPagePermissions ? 'Comprobando...' : 'Comprobar'}
+                  </button>
+                </form>
+                {pagePermissionsError ? <p role="status" className="mt-2 text-xs text-rose-200">{pagePermissionsError}</p> : null}
+                {pagePermissionsResult ? (
+                  <div role="status" className="mt-2 space-y-1 text-xs">
+                    {['pages_show_list', 'pages_messaging', 'pages_manage_metadata'].map((permission) => (
+                      <p key={permission}>{permission}: {pagePermissionsResult[permission] === true ? 'Autorizado' : pagePermissionsResult[permission] === false ? 'No autorizado' : 'Desconocido'}</p>
+                    ))}
+                  </div>
+                ) : null}
+              </details>
             </div>
           </div>
 

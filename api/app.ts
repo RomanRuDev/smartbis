@@ -37,6 +37,7 @@ import {
   fetchCurrentPageAds,
   handleWebhookGet,
   handleWebhookPost,
+  inspectGranularPagePermissions,
   listChats,
   listUserPages,
   renewUserLongLivedToken,
@@ -868,6 +869,25 @@ app.get('/api/meta/oauth/url', requireAuth, csGuard(CS_ADMIN_ROLES), async (_req
   const user = res.locals.user as DbAuthUser
   const url = buildOAuthLoginURL(user.tenantId, '/settings?meta=1')
   res.status(200).json({ url })
+})
+
+app.post('/api/meta/pages/inspect', requireAuth, csGuard(CS_ADMIN_ROLES), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const pageId = typeof req.body?.pageId === 'string' ? req.body.pageId.trim() : ''
+    if (!/^\d{1,32}$/.test(pageId)) {
+      res.status(400).json({ error: 'Ingresa un ID de página válido.' })
+      return
+    }
+    const user = res.locals.user as DbAuthUser
+    const cfg = await getTenantMetaConfig(user.tenantId)
+    if (!cfg.userLongLivedToken) {
+      res.status(409).json({ error: 'Conecta primero la cuenta de Facebook que deseas comprobar.' })
+      return
+    }
+    const permissions = await inspectGranularPagePermissions(cfg.userLongLivedToken, pageId)
+    res.setHeader('Cache-Control', 'no-store')
+    res.status(200).json({ permissions })
+  } catch (error) { next(error) }
 })
 
 // Reconsultar las páginas con el token de usuario que el callback OAuth ya
