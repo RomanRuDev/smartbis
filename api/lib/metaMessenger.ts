@@ -1012,6 +1012,82 @@ function categorizeGraphError(message: unknown): NonNullable<DirectResourceProbe
   return 'other'
 }
 
+type TokenComparisonItem = {
+  valid: boolean | null
+  type: 'USER' | 'PAGE' | 'APP' | 'SYSTEM_USER' | 'other' | null
+  expectedApp: boolean | null
+  accountsHttpStatus: number | null
+  accountsResult: 'ok' | 'api_error' | 'invalid_response' | 'request_failed'
+  firstPageCount: number | null
+  hasNextPage: boolean | null
+}
+
+export async function compareFacebookUserTokens(initialToken: string, finalToken: string, credentials = { appId: APP_ID, appSecret: APP_SECRET }) {
+  async function inspect(token: string): Promise<{ summary: TokenComparisonItem; userId: string | null; appId: string | null }> {
+    const summary: TokenComparisonItem = {
+      valid: null,
+      type: null,
+      expectedApp: null,
+      accountsHttpStatus: null,
+      accountsResult: 'request_failed',
+      firstPageCount: null,
+      hasNextPage: null,
+    }
+    let userId: string | null = null
+    let appId: string | null = null
+    const debug = async () => {
+      if (!credentials.appId || !credentials.appSecret) return
+      try {
+        const url = new URL(`${GRAPH_BASE}/debug_token`)
+        url.searchParams.set('input_token', token)
+        url.searchParams.set('access_token', `${credentials.appId}|${credentials.appSecret}`)
+        const response = await fetch(url, { signal: AbortSignal.timeout(8000) })
+        const payload = await response.json() as any
+        const data = payload?.data
+        if (!response.ok || payload?.error || data?.error || !data || typeof data.is_valid !== 'boolean') return
+        summary.valid = data.is_valid
+        if (typeof data.type === 'string') {
+          summary.type = ['USER', 'PAGE', 'APP', 'SYSTEM_USER'].includes(data.type) ? data.type : 'other'
+        }
+        if (data.is_valid && typeof data.app_id === 'string' && data.app_id) {
+          appId = data.app_id
+          summary.expectedApp = appId === credentials.appId
+        }
+        if (data.is_valid && summary.type === 'USER' && typeof data.user_id === 'string' && data.user_id) userId = data.user_id
+      } catch {}
+    }
+    const accounts = async () => {
+      try {
+        const url = new URL(`${GRAPH_BASE}/me/accounts`)
+        url.searchParams.set('fields', 'id,name,access_token')
+        url.searchParams.set('access_token', token)
+        const response = await fetch(url, { signal: AbortSignal.timeout(8000) })
+        summary.accountsHttpStatus = response.status
+        const payload = await response.json() as any
+        if (!response.ok || payload?.error) {
+          summary.accountsResult = 'api_error'
+        } else if (!Array.isArray(payload?.data)) {
+          summary.accountsResult = 'invalid_response'
+        } else {
+          summary.accountsResult = 'ok'
+          summary.firstPageCount = payload.data.length
+          summary.hasNextPage = typeof payload?.paging?.next === 'string' && payload.paging.next.length > 0
+        }
+      } catch {}
+    }
+    await Promise.all([debug(), accounts()])
+    return { summary, userId, appId }
+  }
+  const [initial, final] = await Promise.all([inspect(initialToken), inspect(finalToken)])
+  return {
+    sameToken: Boolean(initialToken && finalToken) ? initialToken === finalToken : null,
+    sameUser: initial.userId && final.userId ? initial.userId === final.userId : null,
+    sameApp: initial.appId && final.appId ? initial.appId === final.appId : null,
+    initial: initial.summary,
+    final: final.summary,
+  }
+}
+
 function commonGranularResourceIds(granularScopes: unknown): string[] | null {
   if (!Array.isArray(granularScopes)) return null
   const targets = ['pages_show_list', 'pages_messaging', 'pages_manage_metadata'].map((name) => {

@@ -199,6 +199,26 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
             granularCommonResource: typeof diagnostic.granularCommonResource === 'boolean' ? diagnostic.granularCommonResource : null,
             directResourceProbe,
           })
+          if (diagnostic.tokenComparison && typeof diagnostic.tokenComparison === 'object') {
+            const comparison = diagnostic.tokenComparison
+            const booleanOrNull = (value: unknown) => typeof value === 'boolean' ? value : null
+            const summarizeToken = (token: any) => ({
+              valid: booleanOrNull(token?.valid),
+              type: ['USER', 'PAGE', 'APP', 'SYSTEM_USER', 'other'].includes(token?.type) ? token.type : null,
+              expectedApp: booleanOrNull(token?.expectedApp),
+              accountsHttpStatus: Number.isInteger(token?.accountsHttpStatus) ? token.accountsHttpStatus : null,
+              accountsResult: ['ok', 'api_error', 'invalid_response', 'request_failed'].includes(token?.accountsResult) ? token.accountsResult : 'unknown',
+              firstPageCount: Number.isInteger(token?.firstPageCount) && token.firstPageCount >= 0 ? token.firstPageCount : null,
+              hasNextPage: booleanOrNull(token?.hasNextPage),
+            })
+            console.info('[Smartbis Facebook] Comparacion de tokens', {
+              sameToken: booleanOrNull(comparison.sameToken),
+              sameUser: booleanOrNull(comparison.sameUser),
+              sameApp: booleanOrNull(comparison.sameApp),
+              initial: summarizeToken(comparison.initial),
+              final: summarizeToken(comparison.final),
+            })
+          }
         } catch {
           console.warn('[Smartbis Facebook] No se pudo leer el diagnostico de Meta')
         }
