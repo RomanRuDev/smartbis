@@ -994,9 +994,16 @@ type PageListDiagnostic = {
   permissions: Record<string, 'granted' | 'declined' | 'expired' | 'not_returned'> | null
   granularPageCounts: Record<string, number | null> | null
   granularCommonResource: boolean | null
+  directResourceProbe: DirectResourceProbe | null
 }
 
-export function hasCommonGranularResource(granularScopes: unknown): boolean | null {
+type DirectResourceProbe = {
+  checked: number
+  truncated: boolean
+  results: Array<{ httpStatus: number | null; result: 'page_token' | 'no_page_token' | 'api_error' | 'request_failed'; errorCode: number | null }>
+}
+
+function commonGranularResourceIds(granularScopes: unknown): string[] | null {
   if (!Array.isArray(granularScopes)) return null
   const targets = ['pages_show_list', 'pages_messaging', 'pages_manage_metadata'].map((name) => {
     const scopes = granularScopes.filter((entry: any) => entry?.scope === name)
@@ -1006,7 +1013,35 @@ export function hasCommonGranularResource(granularScopes: unknown): boolean | nu
   })
   if (targets.some((ids) => ids === null)) return null
   const [pages, messaging, metadata] = targets as Set<string>[]
-  return Array.from(pages).some((id) => messaging.has(id) && metadata.has(id))
+  return Array.from(pages).filter((id) => messaging.has(id) && metadata.has(id))
+}
+
+export function hasCommonGranularResource(granularScopes: unknown): boolean | null {
+  const ids = commonGranularResourceIds(granularScopes)
+  return ids === null ? null : ids.length > 0
+}
+
+export async function probeCommonGranularResources(granularScopes: unknown, userToken: string): Promise<DirectResourceProbe | null> {
+  const ids = commonGranularResourceIds(granularScopes)
+  if (!ids || ids.some((id) => !/^\d+$/.test(id))) return null
+  const selectedIds = ids.slice(0, 3)
+  const results: DirectResourceProbe['results'] = await Promise.all(selectedIds.map(async (id) => {
+    try {
+      const url = new URL(`${GRAPH_BASE}/${id}`)
+      url.searchParams.set('fields', 'id,name,access_token')
+      url.searchParams.set('access_token', userToken)
+      const response = await fetch(url, { signal: AbortSignal.timeout(8000) })
+      const data = await response.json() as any
+      if (!response.ok || data?.error) {
+        return { httpStatus: response.status, result: 'api_error' as const, errorCode: Number.isInteger(data?.error?.code) ? data.error.code : null }
+      }
+      const hasPageToken = String(data?.id || '') === id && typeof data?.access_token === 'string' && data.access_token.length > 0
+      return { httpStatus: response.status, result: hasPageToken ? 'page_token' as const : 'no_page_token' as const, errorCode: null }
+    } catch {
+      return { httpStatus: null, result: 'request_failed' as const, errorCode: null }
+    }
+  }))
+  return { checked: results.length, truncated: ids.length > selectedIds.length, results }
 }
 
 export function summarizeGranularPageCounts(granularScopes: unknown): Record<string, number | null> | null {
@@ -1061,6 +1096,7 @@ export async function listUserPages(longLivedUserToken: string): Promise<{ succe
         permissions: null,
         granularPageCounts: null,
         granularCommonResource: null,
+        directResourceProbe: null,
       }
       try {
         const permissionsUrl = `${GRAPH_BASE}/me/permissions?access_token=${encodeURIComponent(longLivedUserToken)}`
@@ -1090,9 +1126,10 @@ export async function listUserPages(longLivedUserToken: string): Promise<{ succe
       } catch {
         diagnostic.permissionsResult = 'request_failed'
       }
-      const tokenInfo = await debugAccessToken(longLivedUserToken)
+      const tokenInfo = await debugAccessToken(longLivedUserToken, { probeCommonResources: true })
       diagnostic.granularPageCounts = tokenInfo?.granularPageCounts ?? null
       diagnostic.granularCommonResource = tokenInfo?.granularCommonResource ?? null
+      diagnostic.directResourceProbe = tokenInfo?.directResourceProbe ?? null
       return { success: true, pages: data.data, diagnostic }
     }
     return { success: true, pages: data.data }
@@ -1124,6 +1161,7 @@ type DebugTokenInfo = {
   granterScopes?: string[]
   granularPageCounts?: Record<string, number | null> | null
   granularCommonResource?: boolean | null
+  directResourceProbe?: DirectResourceProbe | null
   error?: string
 }
 
@@ -1134,12 +1172,12 @@ const debugTokenCache = new Map<string, { expiresAt: number; value: DebugTokenIn
  * Valida un access_token (page o user) contra debug_token y retorna
  * su info vigente (scopes, expire_at, type). Si es inválido/expirado retorna null.
  */
-export async function debugAccessToken(accessToken: string): Promise<DebugTokenInfo | null> {
+export async function debugAccessToken(accessToken: string, options?: { probeCommonResources?: boolean }): Promise<DebugTokenInfo | null> {
   if (!accessToken) return null
   const at = String(accessToken).trim()
   if (!at) return null
   const cached = debugTokenCache.get(at)
-  if (cached && cached.expiresAt > Date.now()) return cached.value
+  if (cached && cached.expiresAt > Date.now() && (!options?.probeCommonResources || cached.value?.directResourceProbe !== undefined)) return cached.value
   const remember = (value: DebugTokenInfo | null, ttl = DEBUG_TOKEN_CACHE_MS) => {
     if (debugTokenCache.size > 1000) {
       const now = Date.now()
@@ -1173,6 +1211,7 @@ export async function debugAccessToken(accessToken: string): Promise<DebugTokenI
       granterScopes: Array.isArray(d.granted_scopes) ? d.granted_scopes : [],
       granularPageCounts: summarizeGranularPageCounts(d.granular_scopes),
       granularCommonResource: hasCommonGranularResource(d.granular_scopes),
+      ...(options?.probeCommonResources ? { directResourceProbe: await probeCommonGranularResources(d.granular_scopes, at) } : {}),
     })
   } catch {
     return remember(null, 60_000)

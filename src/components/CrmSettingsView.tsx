@@ -162,6 +162,18 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
               return [name, Number.isInteger(count) && count >= 0 ? count : null]
             }))
             : null
+          const probe = diagnostic.directResourceProbe
+          const directResourceProbe = probe && Array.isArray(probe.results)
+            ? {
+              checked: Number.isInteger(probe.checked) && probe.checked >= 0 && probe.checked <= 3 ? probe.checked : null,
+              truncated: typeof probe.truncated === 'boolean' ? probe.truncated : null,
+              results: probe.results.slice(0, 3).map((entry: any) => ({
+                httpStatus: Number.isInteger(entry?.httpStatus) ? entry.httpStatus : null,
+                result: ['page_token', 'no_page_token', 'api_error', 'request_failed'].includes(entry?.result) ? entry.result : 'unknown',
+                errorCode: Number.isInteger(entry?.errorCode) ? entry.errorCode : null,
+              })),
+            }
+            : null
           console.info('[Smartbis Facebook] Respuesta de Meta', {
             accountsHttpStatus: Number.isInteger(diagnostic.accountsHttpStatus) ? diagnostic.accountsHttpStatus : null,
             minimalAccountsHttpStatus: Number.isInteger(diagnostic.minimalAccountsHttpStatus) ? diagnostic.minimalAccountsHttpStatus : null,
@@ -171,6 +183,7 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
             permissions,
             granularPageCounts,
             granularCommonResource: typeof diagnostic.granularCommonResource === 'boolean' ? diagnostic.granularCommonResource : null,
+            directResourceProbe,
           })
         } catch {
           console.warn('[Smartbis Facebook] No se pudo leer el diagnostico de Meta')

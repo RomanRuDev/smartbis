@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildOAuthLoginURL, hasCommonGranularResource, listUserPages, summarizeGranularPageCounts } from './metaMessenger.js'
+import { buildOAuthLoginURL, hasCommonGranularResource, listUserPages, probeCommonGranularResources, summarizeGranularPageCounts } from './metaMessenger.js'
 
 test('solicita solo permisos aprobados para conectar Messenger', () => {
   const url = new URL(buildOAuthLoginURL('test-tenant'))
@@ -139,6 +139,32 @@ test('no conecta una respuesta mínima sin token de página', async () => {
     assert.equal(result.success, true)
     assert.deepEqual(result.pages, [])
     assert.equal(result.diagnostic?.minimalAccountsResult, 'invalid_response')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('consulta directamente recursos comunes sin exponer IDs ni tokens', async () => {
+  const originalFetch = globalThis.fetch
+  const scopes = ['pages_show_list', 'pages_messaging', 'pages_manage_metadata'].map((scope) => ({ scope, target_ids: ['12345', '67890'] }))
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input))
+    assert.equal(url.searchParams.get('fields'), 'id,name,access_token')
+    if (url.pathname.endsWith('/12345')) return Response.json({ id: '12345', name: 'Private page', access_token: 'secret-page-token' })
+    return Response.json({ error: { code: 200, message: 'private error' } }, { status: 403 })
+  }
+  try {
+    const result = await probeCommonGranularResources(scopes, 'secret-user-token')
+    assert.deepEqual(result, {
+      checked: 2,
+      truncated: false,
+      results: [
+        { httpStatus: 200, result: 'page_token', errorCode: null },
+        { httpStatus: 403, result: 'api_error', errorCode: 200 },
+      ],
+    })
+    assert.doesNotMatch(JSON.stringify(result), /12345|67890|secret|Private page|private error/)
+    assert.equal(await probeCommonGranularResources(scopes.slice(0, 2), 'secret-user-token'), null)
   } finally {
     globalThis.fetch = originalFetch
   }
