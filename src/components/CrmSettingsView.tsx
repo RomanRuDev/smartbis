@@ -170,6 +170,7 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
             permissionsResult,
             permissions,
             granularPageCounts,
+            granularCommonResource: typeof diagnostic.granularCommonResource === 'boolean' ? diagnostic.granularCommonResource : null,
           })
         } catch {
           console.warn('[Smartbis Facebook] No se pudo leer el diagnostico de Meta')
