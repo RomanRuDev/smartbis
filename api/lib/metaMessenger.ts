@@ -985,7 +985,14 @@ export async function exchangeLongLivedUserToken(shortLivedToken: string): Promi
   } catch { return null }
 }
 
-export async function listUserPages(longLivedUserToken: string): Promise<{ success: boolean; pages: any[]; error?: string }> {
+type PageListDiagnostic = {
+  accountsHttpStatus: number
+  permissionsHttpStatus: number | null
+  permissionsResult: 'unavailable' | 'success' | 'invalid_response' | 'request_failed'
+  permissions: Record<string, 'granted' | 'declined' | 'expired' | 'not_returned'> | null
+}
+
+export async function listUserPages(longLivedUserToken: string): Promise<{ success: boolean; pages: any[]; error?: string; diagnostic?: PageListDiagnostic }> {
   try {
     const url = `${GRAPH_BASE}/me/accounts?fields=id,name,access_token,category,cover,picture{url}&access_token=${encodeURIComponent(longLivedUserToken)}`
     const r = await fetch(url)
@@ -1007,21 +1014,41 @@ export async function listUserPages(longLivedUserToken: string): Promise<{ succe
       return { success: false, pages: [], error: 'Respuesta /me/accounts inválida.' }
     }
     if (data.data.length === 0) {
+      const diagnostic: PageListDiagnostic = {
+        accountsHttpStatus: r.status,
+        permissionsHttpStatus: null,
+        permissionsResult: 'unavailable',
+        permissions: null,
+      }
       try {
         const permissionsUrl = `${GRAPH_BASE}/me/permissions?access_token=${encodeURIComponent(longLivedUserToken)}`
         const permissionsResponse = await fetch(permissionsUrl)
+        diagnostic.permissionsHttpStatus = permissionsResponse.status
         const permissions = await permissionsResponse.json() as any
         if (permissionsResponse.ok && !permissions?.error && Array.isArray(permissions?.data)) {
+          diagnostic.permissionsResult = 'success'
+          diagnostic.permissions = Object.fromEntries(
+            ['pages_show_list', 'pages_messaging', 'pages_manage_metadata', 'public_profile'].map((name) => {
+              const status = permissions.data.find((entry: any) => entry?.permission === name)?.status
+              return [name, status === 'granted' || status === 'declined' || status === 'expired' ? status : 'not_returned']
+            }),
+          )
           const pagePermission = permissions.data.find((entry: any) => entry?.permission === 'pages_show_list')
           if (pagePermission?.status !== 'granted') {
             return {
               success: false,
               pages: [],
               error: 'Facebook no concedió el permiso para mostrar tus páginas (pages_show_list). Vuelve a conectar Facebook y acepta el permiso de acceso a tus páginas.',
+              diagnostic,
             }
           }
+        } else {
+          diagnostic.permissionsResult = 'invalid_response'
         }
-      } catch {}
+      } catch {
+        diagnostic.permissionsResult = 'request_failed'
+      }
+      return { success: true, pages: data.data, diagnostic }
     }
     return { success: true, pages: data.data }
   } catch (e: any) {

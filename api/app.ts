@@ -721,6 +721,7 @@ app.get('/api/webhooks/facebook/oauth/callback', async (req: Request, res: Respo
       llt_ok?: '1'
       pages_error?: string
       pages_empty?: '1'
+      pages_diagnostic?: string
       tenantId?: string
     }
     let payload: Payload
@@ -760,6 +761,7 @@ app.get('/api/webhooks/facebook/oauth/callback', async (req: Request, res: Respo
           llt_ok: '1',
           tenantId,
         }
+        if (pagesResult.diagnostic) payload.pages_diagnostic = JSON.stringify(pagesResult.diagnostic)
         if (!pagesResult.success) {
           payload.pages_error = String(pagesResult.error || 'Error consultando páginas').slice(0, 400)
         } else if (!Array.isArray(pagesResult.pages) || pagesResult.pages.length === 0) {
