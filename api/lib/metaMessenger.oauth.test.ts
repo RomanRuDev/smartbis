@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildOAuthLoginURL, hasCommonGranularResource, listUserPages, matchGranularPagePermissions, probeCommonGranularResources, summarizeGranularPageCounts } from './metaMessenger.js'
+import { buildOAuthLoginURL, compareFacebookUserTokens, hasCommonGranularResource, listUserPages, matchGranularPagePermissions, probeCommonGranularResources, summarizeGranularPageCounts } from './metaMessenger.js'
 
 test('solicita solo permisos aprobados para conectar Messenger', () => {
   const url = new URL(buildOAuthLoginURL('test-tenant'))
@@ -182,4 +182,53 @@ test('compara la pagina solicitada sin revelar otros recursos', () => {
   assert.doesNotMatch(JSON.stringify(result), /12345|9999/)
   assert.equal(matchGranularPagePermissions(undefined, '12345'), null)
   assert.equal(matchGranularPagePermissions(scopes, 'invalid/id'), null)
+})
+
+test('compara tokens y primera página sin exponer credenciales ni identidades', async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input))
+    if (url.pathname.endsWith('/debug_token')) {
+      return Response.json({ data: { is_valid: true, type: 'USER', app_id: 'private-app', user_id: 'private-user' } })
+    }
+    assert.equal(url.searchParams.get('fields'), 'id,name,access_token')
+    return Response.json({ data: url.searchParams.get('access_token') === 'initial-secret' ? [{ id: 'private-page', access_token: 'page-secret' }] : [], paging: { next: 'private-pagination-url' } })
+  }
+  try {
+    const result = await compareFacebookUserTokens('initial-secret', 'final-secret', { appId: 'private-app', appSecret: 'app-secret' })
+    assert.equal(result.sameToken, false)
+    assert.equal(result.sameUser, true)
+    assert.equal(result.sameApp, true)
+    assert.equal(result.initial.valid, true)
+    assert.equal(result.initial.type, 'USER')
+    assert.equal(result.initial.expectedApp, true)
+    assert.equal(result.initial.firstPageCount, 1)
+    assert.equal(result.final.firstPageCount, 0)
+    assert.equal(result.final.hasNextPage, true)
+    assert.doesNotMatch(JSON.stringify(result), /secret|private/)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('distingue fallos de Meta de una lista vacía al comparar tokens', async () => {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input))
+    if (url.pathname.endsWith('/debug_token')) return Response.json({ error: { message: 'secret' } }, { status: 400 })
+    return Response.json({ error: { message: 'secret' } }, { status: 429 })
+  }
+  try {
+    const result = await compareFacebookUserTokens('same-secret', 'same-secret', { appId: 'app', appSecret: 'app-secret' })
+    assert.equal(result.sameToken, true)
+    assert.equal(result.sameUser, null)
+    assert.equal(result.sameApp, null)
+    assert.equal(result.initial.valid, null)
+    assert.equal(result.initial.accountsResult, 'api_error')
+    assert.equal(result.initial.accountsHttpStatus, 429)
+    assert.equal(result.initial.firstPageCount, null)
+    assert.doesNotMatch(JSON.stringify(result), /secret/)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
