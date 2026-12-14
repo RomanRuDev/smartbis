@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildOAuthLoginURL, hasCommonGranularResource, listUserPages, probeCommonGranularResources, summarizeGranularPageCounts } from './metaMessenger.js'
+import { buildOAuthLoginURL, hasCommonGranularResource, listUserPages, matchGranularPagePermissions, probeCommonGranularResources, summarizeGranularPageCounts } from './metaMessenger.js'
 
 test('solicita solo permisos aprobados para conectar Messenger', () => {
   const url = new URL(buildOAuthLoginURL('test-tenant'))
@@ -168,4 +168,17 @@ test('consulta directamente recursos comunes sin exponer IDs ni tokens', async (
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test('compara la pagina solicitada sin revelar otros recursos', () => {
+  const scopes = [
+    { scope: 'pages_show_list', target_ids: ['12345', '9999'] },
+    { scope: 'pages_messaging', target_ids: ['9999'] },
+    { scope: 'pages_manage_metadata' },
+  ]
+  const result = matchGranularPagePermissions(scopes, '12345')
+  assert.deepEqual(result, { pages_show_list: true, pages_messaging: false, pages_manage_metadata: null })
+  assert.doesNotMatch(JSON.stringify(result), /12345|9999/)
+  assert.equal(matchGranularPagePermissions(undefined, '12345'), null)
+  assert.equal(matchGranularPagePermissions(scopes, 'invalid/id'), null)
 })

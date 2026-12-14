@@ -1025,6 +1025,32 @@ function commonGranularResourceIds(granularScopes: unknown): string[] | null {
   return Array.from(pages).filter((id) => messaging.has(id) && metadata.has(id))
 }
 
+export function matchGranularPagePermissions(granularScopes: unknown, pageId: string): Record<string, boolean | null> | null {
+  if (!Array.isArray(granularScopes) || !/^\d+$/.test(pageId)) return null
+  return Object.fromEntries(['pages_show_list', 'pages_messaging', 'pages_manage_metadata'].map((name) => {
+    const scopes = granularScopes.filter((entry: any) => entry?.scope === name)
+    if (scopes.length !== 1 || !Array.isArray(scopes[0]?.target_ids)) return [name, null]
+    const ids = scopes[0].target_ids
+    if (!ids.every((id: unknown) => typeof id === 'string' && id.length > 0)) return [name, null]
+    return [name, ids.includes(pageId)]
+  }))
+}
+
+export async function inspectGranularPagePermissions(userToken: string, pageId: string): Promise<Record<string, boolean | null> | null> {
+  if (!APP_ID || !APP_SECRET || !userToken || !/^\d+$/.test(pageId)) return null
+  try {
+    const url = new URL(`${GRAPH_BASE}/debug_token`)
+    url.searchParams.set('input_token', userToken)
+    url.searchParams.set('access_token', `${APP_ID}|${APP_SECRET}`)
+    const response = await fetch(url, { signal: AbortSignal.timeout(8000) })
+    const payload = await response.json() as any
+    if (!response.ok || payload?.error || payload?.data?.error || payload?.data?.is_valid !== true) return null
+    return matchGranularPagePermissions(payload.data.granular_scopes, pageId)
+  } catch {
+    return null
+  }
+}
+
 export function hasCommonGranularResource(granularScopes: unknown): boolean | null {
   const ids = commonGranularResourceIds(granularScopes)
   return ids === null ? null : ids.length > 0
