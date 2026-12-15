@@ -15,7 +15,7 @@ export type PricingPlan = {
 // Para agregar paquetes (3 o 4 cards) basta con sumar elementos aquí
 export const PRICING_PLANS: PricingPlan[] = [
   {
-    planId: 'base_849',
+    planId: 'base_449',
     name: 'Paquete Básico',
     tagline: 'Todo lo esencial para atender y vender en automático.',
     price: '$449.00',

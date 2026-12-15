@@ -101,6 +101,7 @@ const during = new Date('2026-11-05T12:00:00Z')
 function billingStatus(overrides: Record<string, unknown> = {}) {
   return {
     subscription_id: 'sub-1',
+    plan_id: 'trial',
     status: 'trialing',
     has_access: true,
     current_period_start: period.start,
@@ -167,6 +168,36 @@ test('with the limit reached, a contact already counted is answered and a new on
   }
 })
 
+test('active paid rollover credits extend the current conversation limit', async () => {
+  const supabase = fakeSupabase((call) => {
+    if (call.table === 'tenant_billing_status') return { body: [billingStatus({ plan_id: 'base_449', conversations_used: 200 })] }
+    if (call.table === 'subscriptions') return { body: [{ rollover_conversations: 500 }] }
+    if (call.table === 'bot_conversations') return { body: [] }
+    return undefined
+  })
+  try {
+    const allowance = await checkBotAllowance('tenant-1', 'psid-new', 'page-1', during)
+    assert.equal(allowance.allowed, true)
+    assert.ok(allowance.allowed && allowance.record)
+  } finally {
+    supabase.restore()
+  }
+})
+
+test('trial conversations do not consume paid rollover credits', async () => {
+  const supabase = fakeSupabase((call) => {
+    if (call.table === 'tenant_billing_status') return { body: [billingStatus({ conversations_used: 200 })] }
+    if (call.table === 'bot_conversations') return { body: [] }
+    return undefined
+  })
+  try {
+    assert.deepEqual(await checkBotAllowance('tenant-1', 'psid-new', 'page-1', during), { allowed: false, reason: 'limit' })
+    assert.ok(!supabase.calls.some((call) => call.table === 'subscriptions' && call.query.get('select') === 'rollover_conversations'))
+  } finally {
+    supabase.restore()
+  }
+})
+
 const basePlan = { id: 'base_849', name: 'Paquete Básico', kind: 'base', price_cents: 84900, currency: 'mxn', conversations: 200, duration_days: 30, is_active: true }
 
 test('the profile shows unlimited, the current trial, or the plan that expired', async () => {
@@ -204,6 +235,36 @@ test('the profile shows unlimited, the current trial, or the plan that expired',
   }
 })
 
+test('the profile includes rollover credits only while the paid plan is active', async () => {
+  const active = fakeSupabase((call) => {
+    if (call.table === 'tenant_billing_status') return { body: [{ ...billingStatus({ plan_id: 'base_449' }), conversations_used: 100 }] }
+    if (call.table === 'subscriptions') return { body: [{ rollover_conversations: 500 }] }
+    if (call.table === 'plans') return { body: [basePlan] }
+    return undefined
+  })
+  try {
+    const status = await getTenantBillingStatus('tenant-1', during)
+    assert.ok(status.kind === 'paid' && status.active)
+    assert.equal(status.conversationsLimit, 700)
+  } finally {
+    active.restore()
+  }
+
+  const expired = fakeSupabase((call) => {
+    if (call.table === 'tenant_billing_status') return { body: [{ ...billingStatus({ has_access: false, plan_id: 'base_449' }), current_period_end: period.start }] }
+    if (call.table === 'plans') return { body: [basePlan] }
+    if (call.table === 'subscriptions') return { body: [{ id: 'sub-1', plan_id: 'base_449', status: 'expired', current_period_end: period.start, rollover_conversations: 500 }] }
+    return undefined
+  })
+  try {
+    const status = await getTenantBillingStatus('tenant-1', during)
+    assert.ok(status.kind === 'paid' && !status.active)
+    assert.equal(status.conversationsLimit, 200)
+  } finally {
+    expired.restore()
+  }
+})
+
 const DAY = 24 * 60 * 60 * 1000
 
 test('paying during the trial keeps the free days left: the 30 paid days start when the trial ends', async () => {
@@ -225,7 +286,7 @@ test('paying during the trial keeps the free days left: the 30 paid days start w
     assert.equal(update?.query.get('id'), 'eq.sub-trial')
     assert.deepEqual(update?.body, {
       plan_id: 'base_849', status: 'active', current_period_start: during.toISOString(), current_period_end: end,
-      canceled_at: null, purchased_by: 'user-1', stripe_customer_id: 'cus_1', updated_at: during.toISOString(),
+      rollover_conversations: 0, canceled_at: null, purchased_by: 'user-1', stripe_customer_id: 'cus_1', updated_at: during.toISOString(),
     })
     assert.ok(!supabase.calls.some((call) => call.table === 'subscriptions' && call.method === 'POST'))
   } finally {
@@ -253,6 +314,22 @@ test('paying after the trial ended, or renewing a paid month, lasts 30 days from
   }
 })
 
+test('renewing an active paid plan carries unused conversations forward', async () => {
+  const supabase = fakeSupabase((call) => {
+    if (call.table === 'plans') return { body: [basePlan] }
+    if (call.table === 'subscriptions' && call.method === 'GET') return { body: [{ id: 'sub-1', status: 'active', current_period_end: period.end, rollover_conversations: 100 }] }
+    if (call.table === 'tenant_billing_status') return { body: [{ ...billingStatus({ plan_id: 'base_849', conversations_limit: 1000, conversations_used: 500 }), subscription_id: 'sub-1' }] }
+    return undefined
+  })
+  try {
+    await activatePaidPlan({ tenantId: 'tenant-1', planId: 'base_449' }, during)
+    const update = supabase.calls.find((call) => call.table === 'subscriptions' && call.method === 'PATCH')
+    assert.equal(update?.body?.rollover_conversations, 600)
+  } finally {
+    supabase.restore()
+  }
+})
+
 test('a payment after the plan ended creates a new current subscription', async () => {
   const supabase = fakeSupabase((call) => (call.table === 'plans' ? { body: [basePlan] } : undefined))
   try {
@@ -260,6 +337,7 @@ test('a payment after the plan ended creates a new current subscription', async 
     const insert = supabase.calls.find((call) => call.table === 'subscriptions' && call.method === 'POST')
     assert.equal(insert?.body?.tenant_id, 'tenant-1')
     assert.equal(insert?.body?.status, 'active')
+    assert.equal(insert?.body?.rollover_conversations, 0)
   } finally {
     supabase.restore()
   }
