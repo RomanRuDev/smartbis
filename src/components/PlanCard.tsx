@@ -20,7 +20,7 @@ export default function PlanCard({ plan, buttonLabel, onSelect, showTrial = true
           <h3 className="font-display text-[22px] font-extrabold text-white">{plan.name}</h3>
           {showTrial ? (
             <span className="rounded-full border border-emerald-400/40 bg-emerald-400/10 px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-emerald-300">
-              15 días gratis
+              30 días gratis
             </span>
           ) : null}
         </div>
@@ -50,12 +50,6 @@ export default function PlanCard({ plan, buttonLabel, onSelect, showTrial = true
               <span>{feature}</span>
             </li>
           ))}
-          <li className="flex items-start gap-3 text-[14px] font-semibold leading-relaxed text-white">
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#1090D0]/20 text-[13px] font-black text-[#4FC3F7]">
-              +
-            </span>
-            <span>Y mucho más…</span>
-          </li>
         </ul>
 
         <button

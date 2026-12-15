@@ -23,6 +23,7 @@ import {
   getMetaOAuthLoginUrl,
   retryMetaPageList,
   getMetaStatus,
+  getBillingStatus,
   listMetaChats,
   getMetaChatDetail,
   sendMetaManual,
@@ -34,6 +35,7 @@ import {
   type MetaStatusResponse,
   type MetaChatItem,
   type MetaMessageRow,
+  type BillingStatus,
 } from '@/lib/api'
 import { useMetaCrmStore, type CrmPage } from '@/store/useMetaCrmStore'
 
@@ -116,6 +118,8 @@ export default function Dashboard({
 
   // Local snapshot meta (evitamos async store race conditions; store sigue como side-effect)
   const [metaStatus, setMetaStatus] = useState<MetaStatusResponse>(initMetaStatus())
+  const [billingStatus, setBillingStatus] = useState<BillingStatus | null>(null)
+  const [plansModalRequest, setPlansModalRequest] = useState(0)
   const [metaChats, setMetaChats] = useState<MetaChatItem[]>([])
   const [selectedPSID, setSelectedPSID] = useState<string | null>(null)
   const [selectedMessages, setSelectedMessages] = useState<MetaMessageRow[]>([])
@@ -125,6 +129,21 @@ export default function Dashboard({
   const [errorStatus, setErrorStatus] = useState('')
   const [errorChats, setErrorChats] = useState('')
   const [errorDetail, setErrorDetail] = useState('')
+
+  useEffect(() => {
+    let active = true
+    const refreshBillingStatus = () => {
+      void getBillingStatus()
+        .then((status) => { if (active) setBillingStatus(status) })
+        .catch(() => {})
+    }
+    refreshBillingStatus()
+    window.addEventListener('focus', refreshBillingStatus)
+    return () => {
+      active = false
+      window.removeEventListener('focus', refreshBillingStatus)
+    }
+  }, [])
 
   const [isDesktop, setIsDesktop] = useState(false)
   const [installedVersion, setInstalledVersion] = useState<String | null>(null)
@@ -611,11 +630,44 @@ export default function Dashboard({
     )
   }
 
+  const hasExpiredPlan = billingStatus?.kind !== undefined
+    && billingStatus.kind !== 'unlimited'
+    && !billingStatus.active
+  const canPurchasePlan = user.posRole === 'owner'
+
   return (
-    <main className="h-screen w-screen overflow-hidden bg-[#0c2a47] text-white">
-      <div className="flex h-screen w-screen flex-row gap-0 overflow-hidden bg-[#0c2a47]">
-        <section className="flex h-screen min-h-0 w-full flex-1 flex-col gap-0 overflow-hidden bg-[#0c2a47]">
-          <div className="h-screen min-h-0 flex-1 overflow-hidden">
+    <main className="flex h-screen w-screen flex-col overflow-hidden bg-[#0c2a47] text-white">
+      {hasExpiredPlan ? (
+        <div role="status" className="z-40 flex w-full shrink-0 items-center border-b border-rose-300/20 bg-rose-950 px-4 py-2.5 text-rose-50 sm:px-6">
+          <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-x-4 gap-y-2">
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-200" />
+              <p className="text-[12px] leading-5 sm:text-[13px]">
+                <span className="font-bold">Tu bot está desactivado porque tu paquete venció.</span>{' '}
+                {canPurchasePlan
+                  ? 'Elige un paquete para reactivar el servicio.'
+                  : 'Contacta al propietario de la cuenta para renovar el paquete.'}
+              </p>
+            </div>
+            {canPurchasePlan ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setCrmPage('myprofile')
+                  setPlansModalRequest((request) => request + 1)
+                }}
+                className="inline-flex shrink-0 items-center gap-2 rounded-md bg-rose-100 px-3 py-1.5 text-xs font-bold text-rose-950 transition hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+              >
+                <PackageCheck className="h-4 w-4" />
+                Ver paquetes
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+      <div className="flex min-h-0 w-full flex-1 flex-row gap-0 overflow-hidden bg-[#0c2a47]">
+        <section className="flex h-full min-h-0 w-full flex-1 flex-col gap-0 overflow-hidden bg-[#0c2a47]">
+          <div className="h-full min-h-0 flex-1 overflow-hidden">
             {crmPage === 'chats' ? (
               isAdminPv ? (
                 renderRestricted('Chats · Acceso restringido', 'Esta zona es exclusiva de Admin CS y del propietario de la cuenta.')
@@ -696,6 +748,9 @@ export default function Dashboard({
                 userName={user.displayName}
                 userRole={user.posRole || 'admin'}
                 memberSince={new Date().toLocaleDateString('es-MX')}
+                openPlansRequest={plansModalRequest}
+                onPlansRequestHandled={() => setPlansModalRequest(0)}
+                onBillingStatusChange={setBillingStatus}
               />
             ) : crmPage === 'accounts' ? (
               user.posRole && !isBaseWorker ? <CrmAccountsView /> : (

@@ -34,7 +34,7 @@ function fakeSupabase(answer: (call: Call) => { status?: number; body?: unknown 
   return { calls, restore: () => { globalThis.fetch = original } }
 }
 
-const trialPlan = { id: 'trial', conversations: 200, duration_days: 15 }
+const trialPlan = { id: 'trial', conversations: 200, duration_days: 30 }
 // Each test asks at its own time, so the 5-minute plan cache never carries over
 let clock = Date.parse('2026-11-05T12:00:00Z')
 const nextNow = () => new Date((clock += 60 * 60 * 1000))
@@ -48,7 +48,7 @@ test('without the trial plan in the table, the trial cannot start', async () => 
   }
 })
 
-test('a new business gets a 15-day trial, only once', async () => {
+test('a new business gets a 30-day trial, only once', async () => {
   let created = false
   const supabase = fakeSupabase((call) => {
     if (call.table === 'plans') return { body: [trialPlan] }
@@ -65,7 +65,7 @@ test('a new business gets a 15-day trial, only once', async () => {
     await startTenantTrial('tenant-1', 'user-1', now)
     const inserts = supabase.calls.filter((call) => call.table === 'subscriptions' && call.method === 'POST')
     assert.equal(inserts.length, 1)
-    const endsAt = new Date(now.getTime() + 15 * 24 * 60 * 60 * 1000).toISOString()
+    const endsAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString()
     assert.deepEqual(inserts[0].body, {
       tenant_id: 'tenant-1',
       plan_id: 'trial',

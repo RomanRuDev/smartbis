@@ -12,6 +12,9 @@ type CrmMyProfileViewProps = {
   userRole?: 'owner' | 'admin' | 'admin_pv' | 'admin_cs' | 'cashier' | 'cs_agent'
   branchName?: string
   memberSince?: string
+  openPlansRequest?: number
+  onPlansRequestHandled?: () => void
+  onBillingStatusChange?: (status: BillingStatus) => void
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -45,6 +48,9 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
     userRole = 'admin',
     branchName = 'Sucursal Principal',
     memberSince = '01/01/2025',
+    openPlansRequest = 0,
+    onPlansRequestHandled,
+    onBillingStatusChange,
   } = props
   const defaultName = displayName || userEmail?.split('@')[0] || 'Usuario'
   const nameSource = typeof initialName === 'string' && initialName.length ? initialName : defaultName
@@ -72,12 +78,22 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
       const status = await getBillingStatus()
       setBilling(status)
       setBillingError('')
+      onBillingStatusChange?.(status)
       return status
     } catch (error) {
       setBillingError(error instanceof Error ? error.message : 'No se pudo cargar tu paquete')
       return null
     }
-  }, [])
+  }, [onBillingStatusChange])
+
+  useEffect(() => {
+    if (!openPlansRequest || !billing) return
+    if (userRole === 'owner' && billing.kind !== 'unlimited') {
+      setCheckoutError('')
+      setShowPlansModal(true)
+    }
+    onPlansRequestHandled?.()
+  }, [openPlansRequest, billing, userRole, onPlansRequestHandled])
 
   useEffect(() => {
     if (paymentReturn) window.history.replaceState(null, '', window.location.pathname)
@@ -107,7 +123,7 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
     userRole === 'owner' && Boolean(billing) && billing?.kind !== 'unlimited' && !(billing?.kind === 'paid' && billing.active)
   const buyLabel = billing?.kind === 'paid' ? 'Renovar paquete' : 'Mejorar paquete'
   const currentPlanTitle =
-    billing?.kind === 'trial' ? 'Paquete gratis · 15 días' : billing?.kind === 'paid' ? billing.planName : 'Plan ilimitado'
+    billing?.kind === 'trial' ? 'Paquete gratis · 30 días' : billing?.kind === 'paid' ? billing.planName : 'Plan ilimitado'
 
   async function buyPlan(planId: string) {
     setCheckoutPlanId(planId)
