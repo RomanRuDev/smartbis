@@ -22,6 +22,7 @@ type PlanRow = { id: string; conversations: number; duration_days: number | null
 
 type BillingStatusRow = {
   subscription_id: string
+  plan_id: string
   status: string
   has_access: boolean
   current_period_start: string
@@ -87,6 +88,13 @@ export type BotAllowance =
   | { allowed: true; record: (() => Promise<void>) | null }
   | { allowed: false; reason: 'no_plan' | 'expired' | 'limit' }
 
+async function getRolloverConversations(subscriptionId: string): Promise<number> {
+  const [row] = await restRequest<Array<{ rollover_conversations: number | null }>>('subscriptions', {
+    query: { select: 'rollover_conversations', id: `eq.${subscriptionId}`, limit: '1' },
+  })
+  return Math.max(0, Number(row?.rollover_conversations || 0))
+}
+
 async function isContactCounted(tenantId: string, contactId: string, periodStart: string) {
   const rows = await restRequest<Array<{ id: number }>>('bot_conversations', {
     query: {
@@ -104,7 +112,7 @@ async function isContactCounted(tenantId: string, contactId: string, periodStart
 export async function checkBotAllowance(tenantId: string, contactId: string, pageId: string, now = new Date()): Promise<BotAllowance> {
   const [status] = await restRequest<BillingStatusRow[]>('tenant_billing_status', {
     query: {
-      select: 'subscription_id,status,has_access,current_period_start,current_period_end,conversations_limit,conversations_used',
+      select: 'subscription_id,plan_id,status,has_access,current_period_start,current_period_end,conversations_limit,conversations_used',
       tenant_id: `eq.${tenantId}`,
       limit: '1',
     },
@@ -124,7 +132,9 @@ export async function checkBotAllowance(tenantId: string, contactId: string, pag
 
   const periodStart = status.current_period_start
   if (await isContactCounted(tenantId, contactId, periodStart)) return { allowed: true, record: null }
-  if (Number(status.conversations_used) >= Number(status.conversations_limit)) return { allowed: false, reason: 'limit' }
+  const rollover = status.plan_id === TRIAL_PLAN_ID ? 0 : await getRolloverConversations(status.subscription_id)
+  const availableConversations = Number(status.conversations_limit) + rollover
+  if (Number(status.conversations_used) >= availableConversations) return { allowed: false, reason: 'limit' }
 
   return {
     allowed: true,
@@ -172,9 +182,9 @@ async function getPlan(planId: string) {
 }
 
 export async function getTenantBillingStatus(tenantId: string, now = new Date()): Promise<BillingStatus> {
-  const [current] = await restRequest<Array<BillingStatusRow & { plan_id: string }>>('tenant_billing_status', {
+  const [current] = await restRequest<BillingStatusRow[]>('tenant_billing_status', {
     query: {
-      select: 'plan_id,status,has_access,current_period_end,conversations_limit,conversations_used',
+      select: 'subscription_id,plan_id,status,has_access,current_period_end,conversations_limit,conversations_used',
       tenant_id: `eq.${tenantId}`,
       limit: '1',
     },
@@ -189,14 +199,19 @@ export async function getTenantBillingStatus(tenantId: string, now = new Date())
   if (!source) return { kind: 'unlimited' }
 
   const plan = await getPlan(source.plan_id)
+  const active = Boolean(current?.has_access) && new Date(source.current_period_end).getTime() > now.getTime()
+  const subscriptionId = current?.subscription_id || last?.id
+  const rollover = active && source.plan_id !== TRIAL_PLAN_ID && subscriptionId
+    ? await getRolloverConversations(subscriptionId)
+    : 0
   return {
     kind: source.plan_id === TRIAL_PLAN_ID ? 'trial' : 'paid',
     planId: source.plan_id,
     planName: plan?.name || source.plan_id,
-    active: Boolean(current?.has_access) && new Date(source.current_period_end).getTime() > now.getTime(),
+    active,
     periodEnd: source.current_period_end,
     conversationsUsed: Number(current?.conversations_used || 0),
-    conversationsLimit: Number(current?.conversations_limit || plan?.conversations || 0),
+    conversationsLimit: Number(current?.conversations_limit ?? plan?.conversations ?? 0) + rollover,
   }
 }
 
@@ -266,6 +281,13 @@ export async function activatePaidPlan(
   })
   const trialEnd = current?.status === 'trialing' ? new Date(current.current_period_end).getTime() : NaN
   const paidFrom = Number.isFinite(trialEnd) && trialEnd > now.getTime() ? trialEnd : now.getTime()
+  let rolloverConversations = 0
+  if (current?.status === 'active') {
+    const previousBilling = await getTenantBillingStatus(input.tenantId, now)
+    if (previousBilling.kind === 'paid' && previousBilling.active) {
+      rolloverConversations = Math.max(0, previousBilling.conversationsLimit - previousBilling.conversationsUsed)
+    }
+  }
 
   const start = now.toISOString()
   const end = new Date(paidFrom + plan.duration_days * DAY_MS).toISOString()
@@ -274,6 +296,7 @@ export async function activatePaidPlan(
     status: 'active',
     current_period_start: start,
     current_period_end: end,
+    rollover_conversations: rolloverConversations,
     canceled_at: null,
     ...(input.userId ? { purchased_by: input.userId } : {}),
     ...(input.stripeCustomerId ? { stripe_customer_id: input.stripeCustomerId } : {}),
