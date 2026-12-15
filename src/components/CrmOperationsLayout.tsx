@@ -68,7 +68,7 @@ export default function CrmOperationsLayout(props: CrmOperationsLayoutProps) {
     : navItems
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-[#0c2a47] text-white">
+    <div className="flex h-full w-full overflow-hidden bg-[#0c2a47] text-white">
       <aside className="flex w-[88px] shrink-0 flex-col items-center border-r border-[#1a3a5a] bg-[#0b2540] px-3 py-5">
         <nav className="flex flex-1 flex-col items-center gap-3">
           {visibleNavItems.map((item) => {

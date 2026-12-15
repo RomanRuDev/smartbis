@@ -208,7 +208,7 @@ test('confirming the account starts its free trial first, and the email announce
     if (call.path === '/auth/v1/admin/users' && call.method === 'POST') return { body: { id: 'user-1', email: call.body.email } }
     if (call.path.startsWith('/rest/v1/tenants') && call.method === 'POST') return { body: [{ id: 'tenant-1', slug: 'C-1' }] }
     if (call.path.startsWith('/rest/v1/tenants')) return { body: [{ id: 'tenant-1', slug: 'C-1', name: 'Cliente', created_by: 'user-1' }] }
-    if (call.path.startsWith('/rest/v1/plans')) return { body: [{ id: 'trial', conversations: 200, duration_days: 15 }] }
+    if (call.path.startsWith('/rest/v1/plans')) return { body: [{ id: 'trial', conversations: 200, duration_days: 30 }] }
     if (call.path === '/auth/v1/admin/users/user-1' && call.method === 'GET') {
       return { body: { id: 'user-1', email: 'ana@empresa.com', email_confirmed_at: confirmed ? '2026-01-01T00:00:00Z' : null } }
     }
@@ -220,7 +220,7 @@ test('confirming the account starts its free trial first, and the email announce
   })
   try {
     const { printed } = await quietly(() => registerDbAccount({ email: 'ana@empresa.com', password: 'Salubel2026' }))
-    assert.match(printed, /15 días de prueba gratis.*hasta 200 conversaciones/)
+    assert.match(printed, /30 días de prueba gratis.*hasta 200 conversaciones/)
     assert.match(printed, /Importante: Smartbis se conecta a la página de Facebook de tu negocio/)
 
     const token = signEmailVerificationToken('user-1', 'ana@empresa.com')

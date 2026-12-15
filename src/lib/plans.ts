@@ -18,17 +18,30 @@ export const PRICING_PLANS: PricingPlan[] = [
     planId: 'base_849',
     name: 'Paquete Básico',
     tagline: 'Todo lo esencial para atender y vender en automático.',
+    price: '$449.00',
+    currency: 'MXN',
+    period: 'mes',
+    // Los mismos días y conversaciones del plan "trial" en Supabase
+    trial: 'Prueba gratis de 30 días con hasta 200 conversaciones, sin pagar nada.',
+    features: [
+      'Incluye 200 chats a clientes por mes (contrata más si lo necesitas)',
+      'Bot con IA para ventas y atención al cliente (Se conecta a tu Messenger, Instagram y WhatsApp)',
+    ],
+  },
+    {
+    planId: 'base_799',
+    name: 'Paquete Intermedio',
+    tagline: 'Más capacidad para atender y vender en automático.',
     price: '$849.00',
     currency: 'MXN',
     period: 'mes',
     // Los mismos días y conversaciones del plan "trial" en Supabase
-    trial: 'Prueba gratis de 15 días con hasta 200 conversaciones, sin pagar nada.',
+    trial: 'Prueba gratis de 30 días con hasta 200 conversaciones, sin pagar nada.',
     features: [
-      'Bot con IA para Messenger, Instagram y WhatsApp',
-      'Hasta 200 conversaciones al mes (contrata más si lo necesitas)',
-      'Hasta 3 subusuarios',
-      'Punto de venta (POS) con módulo de inventario de productos',
-      'Notificación diaria de tus ventas a tu WhatsApp',
+      'Incluye 1000 chats a clientes por mes (contrata más si lo necesitas)',
+      'Punto de venta (POS) con módulo de inventario',
+      'Bot con IA para ventas y atención al cliente (Se conecta a tu Messenger, Instagram y WhatsApp)',
+      'Módulo de agenda para gestionar citas a tus clientes',
     ],
   },
 ]
