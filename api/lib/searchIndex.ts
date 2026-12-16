@@ -664,11 +664,13 @@ function isLevenshteinDistanceOne(a: string, b: string): boolean {
   return isLevenshteinDistanceWithin(a, b, 1)
 }
 
-function detectBlockKind(block: string, fields: Record<string, string>, section: DocumentSection) {
+function detectBlockKind(block: string, fields: Record<string, string>, section: DocumentSection, detectedCatalog = false) {
   const normalizedBlock = normalizeText(block)
   const normalizedTitle = normalizeText(fields.name || extractBlockTitle(block))
 
-  if (fields.name && section === 'cursos') {
+  // A card of a detected catalog stays a card though it has an address
+  // ("Ubicación del lote: ...") or a phone
+  if (fields.name && (section === 'cursos' || detectedCatalog)) {
     return 'catalog_item'
   }
 
@@ -718,7 +720,7 @@ function toIndexedBlock(document: WorkspaceDocument, block: string, index: numbe
     titleTokens: extractQueryWords(title),
     bodyTokens: extractQueryWords(`${title} ${body}`),
     fields,
-    kind: detectBlockKind(body, fields, document.section),
+    kind: detectBlockKind(body, fields, document.section, Boolean(document.catalogName)),
   }
 }
 
@@ -1001,7 +1003,13 @@ function buildOfferOverview(blocks: IndexedBlock[]) {
   const named = blocks.filter((block) => isCatalogLikeBlock(block) && block.fields.name)
   const treatments = blocks.filter(isTreatmentBlock)
   const courses = named.filter((block) => block.document.section === 'cursos')
-  const products = named.filter((block) => block.document.section === 'productos')
+  const products = named.filter((block) => block.document.section === 'productos' && !block.document.catalogName)
+  // Catalogs detected in other documents ("Terrenos") are listed under their own name
+  const otherCatalogs = new Map<string, IndexedBlock[]>()
+  for (const block of named) {
+    const label = block.document.section === 'productos' ? block.document.catalogName : undefined
+    if (label) otherCatalogs.set(label, [...(otherCatalogs.get(label) || []), block])
+  }
   const otherServices = named.filter((block) => block.document.section === 'general' && !treatments.includes(block))
 
   const lines: string[] = []
@@ -1022,11 +1030,15 @@ function buildOfferOverview(blocks: IndexedBlock[]) {
   } else if (products.length > 0) {
     lines.push(`- Productos (${products.length}): ${uniqueNames(products).join(', ')}`)
   }
+  for (const [label, items] of otherCatalogs) {
+    const names = uniqueNames(items)
+    lines.push(`- ${label} (${items.length}): ${names.slice(0, MAX_LIST_ITEMS).join(', ')}${names.length > MAX_LIST_ITEMS ? ', entre otros' : ''}`)
+  }
   if (lines.length === 0) return null
 
   return {
     contextBlock: `Catalogo resumido encontrado en los documentos (todo lo que ofrece el negocio, por tipo; si el cliente quiere detalles, pregunta que le interesa):\n${lines.join('\n')}`.slice(0, MAX_CONTEXT_CHARS * 2),
-    blocks: [...courses, ...treatments, ...otherServices, ...products],
+    blocks: [...courses, ...treatments, ...otherServices, ...products, ...[...otherCatalogs.values()].flat()],
   }
 }
 
@@ -1129,19 +1141,44 @@ function buildStructuredCatalogSummary(blocks: IndexedBlock[], maxChars: number)
   return `Catalogo resumido encontrado en los documentos:\n${lines.join('\n')}`
 }
 
+// A document named otherwise (terrenos.md, autos.md, servicios.md) is a catalog
+// when it is made of item cards with a name and a price; cursos.md and
+// productos.md keep the section their name gives them
+const CATALOG_MIN_CARDS = 2
+const CATALOG_MIN_CARD_RATIO = 0.6
+
+function catalogNameFromTitle(title: string) {
+  const name = title.replace(/\.[a-z0-9]+$/i, '').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return name ? name.charAt(0).toUpperCase() + name.slice(1) : 'Catalogo'
+}
+
+export function detectCatalogDocument(document: WorkspaceDocument): WorkspaceDocument {
+  if (document.section !== 'general' || !document.isActive) return document
+  // Treatments have their own handling, and the synced ads are not for sale
+  if (/tratami|^anuncios\b/.test(normalizeText(document.title))) return document
+  const blocks = splitDocumentIntoBlocks(document)
+  const cards = blocks.filter((block) => {
+    const fields = extractBlockFields(block)
+    return Boolean(fields.name && fields.price)
+  })
+  if (cards.length < CATALOG_MIN_CARDS || cards.length < blocks.length * CATALOG_MIN_CARD_RATIO) return document
+  return { ...document, section: 'productos', catalogName: catalogNameFromTitle(document.title) }
+}
+
 export function createSearchIndex(input: { tenantId: string; documents: WorkspaceDocument[] }) {
-  const activeDocuments = input.documents.filter((document) => document.isActive)
+  const documents = input.documents.map(detectCatalogDocument)
+  const activeDocuments = documents.filter((document) => document.isActive)
   const blocks = activeDocuments.flatMap((document) =>
     splitDocumentIntoBlocks(document).map((block, index) => toIndexedBlock(document, block, index)),
   )
 
   return {
     tenantId: input.tenantId,
-    documents: input.documents,
+    documents,
     blocks,
     signature: getSearchIndexSignature(activeDocuments),
     stats: {
-      documents: input.documents.length,
+      documents: documents.length,
       activeDocuments: activeDocuments.length,
       blocks: blocks.length,
     },
@@ -1375,7 +1412,11 @@ const AMOUNT_WORDS: Record<string, number> = {
 // The amount a question asks about: "1000", "1,500 pesos", "$500", "mil",
 // "dos mil", "quinientos pesos". A small number needs a currency word or "$",
 // and a number with a unit ("aguja 30 g", "toxina 100 u", "500 ml") is not a price
-const AMOUNT_UNITS = new Set(['g', 'gr', 'mg', 'kg', 'ml', 'l', 'u', 'ui', 'mm', 'cm', 'cap', 'piezas', 'pzas', 'unidades', 'puntas', 'horas', 'dias'])
+const AMOUNT_UNITS = new Set([
+  'g', 'gr', 'mg', 'kg', 'ml', 'l', 'u', 'ui', 'mm', 'cm', 'cap', 'piezas', 'pzas', 'unidades', 'puntas', 'horas', 'dias',
+  // Surfaces and distances ("terrenos de 300 m2") are not prices
+  'm', 'm2', 'mt', 'mts', 'mt2', 'mts2', 'metro', 'metros', 'ha', 'hectarea', 'hectareas', 'km', 'km2',
+])
 
 function findAskedAmount(query: string): number | null {
   // The search gets "1,500" already normalized to "1 500"
@@ -1430,6 +1471,126 @@ function buildPriceRangeSummary(blocks: IndexedBlock[], amount: number) {
 
 const SELLING_QUESTION = /\b(?:venden|vendes|vendemos|vender|venta|ventas|comercializan|distribuyen)\b/
 
+// ===== Catalogs detected in other documents (terrenos.md, autos.md) =====
+// "que terrenos tienen", "terrenos de 300 m2", "el terreno mas barato" ask
+// about the whole catalog: the model gets every card with its fields, not the
+// 4 best-scored blocks, so it can list or filter them
+const MAX_CATALOG_LIST_CHARS = MAX_CONTEXT_CHARS * 3
+const MAX_CATALOG_LINE_CHARS = 320
+const MAX_CATALOG_EXTRA_BLOCKS = 2
+
+type DetectedCatalog = { label: string; nouns: Set<string>; cards: IndexedBlock[] }
+const DETECTED_CATALOGS = new WeakMap<IndexedBlock[], DetectedCatalog[]>()
+
+// "terrenos" also answers to "terreno"; "lote" to "lotes"
+function nounForms(word: string) {
+  const forms = new Set([word])
+  if (word.endsWith('es') && word.length > 5) forms.add(word.slice(0, -2))
+  if (word.endsWith('s') && word.length > 4) forms.add(word.slice(0, -1))
+  else forms.add(`${word}s`).add(`${word}es`)
+  return [...forms].filter((form) => form.length >= 4)
+}
+
+function detectedCatalogs(index: SearchIndex): DetectedCatalog[] {
+  const cached = DETECTED_CATALOGS.get(index.blocks)
+  if (cached) return cached
+  const byLabel = new Map<string, IndexedBlock[]>()
+  for (const block of index.blocks) {
+    const label = block.document.section === 'productos' ? block.document.catalogName : undefined
+    if (label && block.fields.name && isCatalogLikeBlock(block)) byLabel.set(label, [...(byLabel.get(label) || []), block])
+  }
+  const catalogs = [...byLabel.entries()].map(([label, cards]) => {
+    // The document's name ("terrenos") and its card headings ("[TERRENO]")
+    const words = [
+      ...normalizeText(label).split(' '),
+      ...cards.flatMap((card) => normalizeText(card.body.match(/^\s*\[([^\]:]+)\]/)?.[1] || '').split(' ')),
+    ].filter((word) => word.length >= 4 && !/^(?:productos?|cursos?)$/.test(word))
+    return { label, cards, nouns: new Set(words.flatMap(nounForms)) }
+  }).filter((catalog) => catalog.nouns.size > 0)
+  DETECTED_CATALOGS.set(index.blocks, catalogs)
+  return catalogs
+}
+
+// The catalogs a question asks about as a whole: it names the catalog but no
+// item of it ("lote 3", "las palmas" name one, and the regular search answers)
+// The documented hours or location ("horario para ver los terrenos") come
+// along as extra blocks after the list
+function findAskedCatalogs(index: SearchIndex, query: string) {
+  const tokens = normalizeText(query).split(' ')
+  const catalogs = detectedCatalogs(index).filter((catalog) => tokens.some((token) => catalog.nouns.has(token)))
+  if (catalogs.length === 0) return []
+  const nouns = new Set(catalogs.flatMap((catalog) => [...catalog.nouns]))
+  const cards = catalogs.flatMap((catalog) => catalog.cards)
+  const namesItem =
+    queryEntityWords(query).some((word) => !nouns.has(word) && index.blocks.some((block) =>
+      (block.document.section !== 'general' || isTreatmentBlock(block)) && blockNameHasWord(block, word))) ||
+    tokens.some((token) => /^\d+$/.test(token) && cards.some((card) => normalizeText(itemName(card)).split(' ').includes(token)))
+  return namesItem ? [] : catalogs
+}
+
+// One line per card with every field: "- Lote 1 | Superficie: 200 m2 | Precio: $450,000 MXN"
+function buildCardLine(card: IndexedBlock) {
+  const fields = card.body.split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line && !isStructuredHeading(line) && !isNamedField(line))
+  return `- ${itemName(card)}${fields.length > 0 ? ` | ${fields.join(' | ')}` : ''}`.slice(0, MAX_CATALOG_LINE_CHARS)
+}
+
+function formatContextBlock(block: IndexedBlock, maxChars: number) {
+  const label = (block.document.catalogName || block.document.section).toUpperCase()
+  const header = block.title
+    ? `[SECCION: ${label} | DOCUMENTO: ${block.document.title} | BLOQUE: ${block.title}]`
+    : `[SECCION: ${label} | DOCUMENTO: ${block.document.title}]`
+  const available = Math.max(0, Math.min(MAX_BLOCK_CHARS, maxChars - header.length - 2))
+  if (available <= 0) return ''
+  const content = block.body.length > available ? `${block.body.slice(0, Math.max(available - 1, 0)).trim()}...` : block.body
+  return content ? `${header}\n${content}` : ''
+}
+
+function buildCatalogListResult(
+  catalogs: DetectedCatalog[],
+  query: string,
+  intent: SearchIntent,
+  rankedBlocks: IndexedBlock[],
+  scores: Map<IndexedBlock, number>,
+): SearchContextResult {
+  const cards = catalogs.flatMap((catalog) => catalog.cards)
+  const label = catalogs.map((catalog) => catalog.label).join(' y ')
+  const lines: string[] = []
+  let remaining = MAX_CATALOG_LIST_CHARS
+  for (const card of cards) {
+    const line = buildCardLine(card)
+    if (line.length + 1 > remaining) break
+    lines.push(line)
+    remaining -= line.length + 1
+  }
+
+  // Too many to list: an asked price narrows them down
+  const askedAmount = lines.length < cards.length ? findAskedAmount(query) : null
+  const priceRange = askedAmount ? buildPriceRangeSummary(cards, askedAmount) : null
+  const catalogContext = priceRange
+    ? priceRange.contextBlock
+    : lines.length === cards.length
+      ? `Catalogo completo de ${label} encontrado en los documentos (${cards.length} en total; usa estos datos para listar, comparar o filtrar por sus caracteristicas o precio):\n${lines.join('\n')}`
+      : `Catalogo de ${label} encontrado en los documentos (se muestran ${lines.length} de ${cards.length}; si el cliente busca algo especifico, pregunta que necesita):\n${lines.join('\n')}`
+
+  // The question may also be about something documented elsewhere
+  // ("terrenos con financiamiento" and a FAQ about financing)
+  const catalogDocuments = new Set(cards.map((card) => card.document.id))
+  const extras = rankedBlocks
+    .filter((block) => !catalogDocuments.has(block.document.id) && (scores.get(block) ?? 0) > (block.document.section === 'general' ? 1 : 0))
+    .slice(0, MAX_CATALOG_EXTRA_BLOCKS)
+  const extraContext = extras.map((block) => formatContextBlock(block, MAX_CONTEXT_CHARS / 2)).filter(Boolean)
+  const listedCards = priceRange ? priceRange.blocks : cards.slice(0, lines.length)
+
+  return {
+    documents: Array.from(new Map([...listedCards, ...extras].map((block) => [block.document.id, block.document])).values()),
+    contextBlock: [catalogContext, ...extraContext].join('\n\n'),
+    matchedBlocks: [...listedCards.slice(0, MAX_CONTEXT_BLOCKS), ...extras],
+    intent,
+  }
+}
+
 function searchCorrectedQuery(index: SearchIndex, query: string): SearchContextResult {
   const intent = analyzeQuery(query)
   // Scored once per block: scoring inside the comparator repeated it on every comparison
@@ -1442,8 +1603,9 @@ function searchCorrectedQuery(index: SearchIndex, query: string): SearchContextR
 
     return new Date(right.document.updatedAt).getTime() - new Date(left.document.updatedAt).getTime()
   })
+  // A detected catalog's cards carry their own address ("Ubicación del lote")
   const candidateBlocks = intent.wantsLocation
-    ? rankedBlocks.filter((block) => block.document.section === 'general')
+    ? rankedBlocks.filter((block) => block.document.section === 'general' || block.document.catalogName)
     : rankedBlocks
   const filteredBlocks = intent.wantsList
     ? candidateBlocks
@@ -1456,6 +1618,9 @@ function searchCorrectedQuery(index: SearchIndex, query: string): SearchContextR
     !intent.wantsList && topBlock && isFaqBlock(topBlock) && topScore >= MIN_STRONG_FAQ_SCORE
       ? filteredBlocks.filter((block) => isFaqBlock(block) || (scores.get(block) ?? 0) >= topScore * WEAK_BLOCK_RATIO)
       : filteredBlocks
+
+  const askedCatalogs = findAskedCatalogs(index, query)
+  if (askedCatalogs.length > 0) return buildCatalogListResult(askedCatalogs, query, intent, rankedBlocks, scores)
 
   // "¿Ustedes venden?", "¿darán datos de proveedores o venden?": whether the
   // business sells. Unless a product is named, the catalog by category answers
@@ -1588,7 +1753,7 @@ function searchCorrectedQuery(index: SearchIndex, query: string): SearchContextR
       break
     }
 
-    const label = block.document.section.toUpperCase()
+    const label = (block.document.catalogName || block.document.section).toUpperCase()
     const header = block.title
       ? `[SECCION: ${label} | DOCUMENTO: ${block.document.title} | BLOQUE: ${block.title}]`
       : `[SECCION: ${label} | DOCUMENTO: ${block.document.title}]`

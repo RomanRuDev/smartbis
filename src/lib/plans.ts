@@ -45,3 +45,36 @@ export const PRICING_PLANS: PricingPlan[] = [
     ],
   },
 ]
+
+// Paquetes de conversaciones extra, para quien ya tiene un paquete activo. Igual
+// que arriba, el precio que se cobra sale de la fila de plans (kind 'extra')
+export const EXTRA_CONVERSATION_PACKS: PricingPlan[] = [
+  {
+    planId: 'extra_1000',
+    name: '1000 conversaciones extra',
+    tagline: 'Para cuando tu bot atiende a muchos clientes nuevos en el mes.',
+    price: '$350.00',
+    currency: 'MXN',
+    period: 'pago único',
+    trial: '',
+    features: [
+      'Agrega 1000 conversaciones a tu bot',
+      'No vencen: las que no uses pasan al siguiente mes',
+      'Se usan cuando se agotan las de tu paquete, mientras esté activo',
+    ],
+  },
+  {
+    planId: 'extra_200',
+    name: '500 conversaciones extra',
+    tagline: 'Un impulso para terminar el mes sin que tu bot deje de responder.',
+    price: '$200.00',
+    currency: 'MXN',
+    period: 'pago único',
+    trial: '',
+    features: [
+      'Agrega 500 conversaciones a tu bot',
+      'No vencen: las que no uses pasan al siguiente mes',
+      'Se usan cuando se agotan las de tu paquete, mientras esté activo',
+    ],
+  },
+]

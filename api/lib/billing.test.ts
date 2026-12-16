@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import type StripeTypes from 'stripe'
 
 process.env.SUPABASE_URL = 'https://supabase.test'
 process.env.SUPABASE_SECRET_KEY = 'service-role-key-for-tests'
@@ -10,7 +11,7 @@ process.env.STRIPE_WEBHOOK_SECRET = 'whsec_for_tests'
 process.env.SMTP_HOST = ''
 
 const { default: Stripe } = await import('stripe')
-const { activatePaidPlan, checkBotAllowance, getTenantBillingStatus, getTrialPlan, handleStripeWebhook, startTenantTrial } =
+const { activatePaidPlan, checkBotAllowance, createPlanCheckout, getTenantBillingStatus, getTrialPlan, handleStripeWebhook, startTenantTrial } =
   await import('./billing.js')
 
 type Call = { method: string; table: string; query: URLSearchParams; body: Record<string, unknown> | undefined }
@@ -216,7 +217,7 @@ test('the profile shows unlimited, the current trial, or the plan that expired',
   try {
     assert.deepEqual(await getTenantBillingStatus('tenant-1', during), {
       kind: 'trial', planId: 'trial', planName: 'Prueba gratis', active: true,
-      periodEnd: period.end, conversationsUsed: 10, conversationsLimit: 200,
+      periodEnd: period.end, conversationsUsed: 10, conversationsLimit: 200, extraConversations: 0,
     })
   } finally {
     trial.restore()
@@ -428,5 +429,169 @@ test('an unpaid checkout activates nothing, and a failed activation can be retri
     assert.equal(release?.query.get('id'), 'eq.evt_retry')
   } finally {
     failing.restore()
+  }
+})
+
+// ===== Extra conversation packs (extra_1000, extra_200) =====
+
+const extraPack = { id: 'extra_200', name: '500 conversaciones extra', kind: 'extra', price_cents: 20000, currency: 'mxn', conversations: 500, duration_days: null, is_active: true }
+
+test('with the plan spent, new contacts use the extra balance and are marked as extra', async () => {
+  const supabase = fakeSupabase((call) => {
+    if (call.table === 'tenant_billing_status') return { body: [billingStatus({ conversations_used: 200 })] }
+    if (call.table === 'tenant_extra_conversations') return { body: [{ available: 3 }] }
+    if (call.table === 'bot_conversations' && call.method === 'GET') return { body: [] }
+    return undefined
+  })
+  try {
+    const allowance = await checkBotAllowance('tenant-1', 'psid-new', 'page-1', during)
+    assert.ok(allowance.allowed && allowance.record)
+    await allowance.record()
+    const insert = supabase.calls.find((call) => call.table === 'bot_conversations' && call.method === 'POST')
+    assert.deepEqual(insert?.body, { tenant_id: 'tenant-1', page_id: 'page-1', contact_id: 'psid-new', uses_extra: true })
+  } finally {
+    supabase.restore()
+  }
+})
+
+test('the plan conversations are used before the extra ones, and without either the bot stops', async () => {
+  const withRoom = fakeSupabase((call) => {
+    if (call.table === 'tenant_billing_status') return { body: [billingStatus({ conversations_used: 150 })] }
+    if (call.table === 'tenant_extra_conversations') return { body: [{ available: 500 }] }
+    return undefined
+  })
+  try {
+    const allowance = await checkBotAllowance('tenant-1', 'psid-new', 'page-1', during)
+    assert.ok(allowance.allowed && allowance.record)
+    await allowance.record()
+    const insert = withRoom.calls.find((call) => call.table === 'bot_conversations' && call.method === 'POST')
+    assert.equal(insert?.body?.uses_extra, undefined)
+    assert.ok(!withRoom.calls.some((call) => call.table === 'tenant_extra_conversations'), 'the balance is not even read while the plan has room')
+  } finally {
+    withRoom.restore()
+  }
+
+  // No balance, or the balance cannot be read: the limit holds
+  for (const extra of [{ body: [{ available: 0 }] }, { body: [] }, { status: 500, body: { message: 'caído' } }]) {
+    const error = console.error
+    console.error = () => {}
+    const spent = fakeSupabase((call) => {
+      if (call.table === 'tenant_billing_status') return { body: [billingStatus({ conversations_used: 200 })] }
+      if (call.table === 'tenant_extra_conversations') return extra
+      return undefined
+    })
+    try {
+      assert.deepEqual(await checkBotAllowance('tenant-1', 'psid-new', 'page-1', during), { allowed: false, reason: 'limit' })
+    } finally {
+      spent.restore()
+      console.error = error
+    }
+  }
+
+  // An expired plan does not use the balance
+  const expired = fakeSupabase((call) => {
+    if (call.table === 'tenant_billing_status') return { body: [billingStatus({ has_access: false })] }
+    if (call.table === 'tenant_extra_conversations') return { body: [{ available: 500 }] }
+    return undefined
+  })
+  try {
+    assert.deepEqual(await checkBotAllowance('tenant-1', 'psid-new', 'page-1', during), { allowed: false, reason: 'expired' })
+  } finally {
+    expired.restore()
+  }
+})
+
+test('the profile shows the extra balance apart from the plan limit', async () => {
+  const supabase = fakeSupabase((call) => {
+    if (call.table === 'tenant_billing_status') return { body: [billingStatus({ conversations_used: 230 })] }
+    if (call.table === 'plans') return { body: [{ ...trialPlan, name: 'Prueba gratis' }] }
+    if (call.table === 'tenant_extra_conversations') return { body: [{ available: 470 }] }
+    return undefined
+  })
+  try {
+    const status = await getTenantBillingStatus('tenant-1', during)
+    assert.ok(status.kind === 'trial')
+    assert.equal(status.conversationsLimit, 200)
+    assert.equal(status.extraConversations, 470)
+  } finally {
+    supabase.restore()
+  }
+})
+
+test('extra packs are sold only with an active plan, at the price of the plans table', async () => {
+  // The checkout checks the plan at the real current time
+  const future = '2099-01-01T00:00:00.000Z'
+  for (const [label, status, expected] of [
+    ['activo', billingStatus({ current_period_end: future }), null],
+    ['vencido', billingStatus({ has_access: false, current_period_end: future }), /paquete activo/],
+  ] as const) {
+    const supabase = fakeSupabase((call) => {
+      if (call.table === 'tenant_billing_status') return { body: [status] }
+      if (call.table === 'plans') return { body: [call.query.get('id') === 'eq.extra_200' ? extraPack : { ...trialPlan, name: 'Prueba gratis' }] }
+      return undefined
+    })
+    // Stripe's SDK does not use fetch: its sessions.create is replaced, so no request leaves
+    type SessionParams = StripeTypes.Checkout.SessionCreateParams
+    const sessions = Object.getPrototypeOf(new Stripe('sk_test_for_tests').checkout.sessions) as { create: (params: SessionParams) => Promise<unknown> }
+    const originalCreate = sessions.create
+    const stripeCalls: SessionParams[] = []
+    sessions.create = async (params: SessionParams) => {
+      stripeCalls.push(params)
+      return { id: 'cs_test_extra', url: 'https://checkout.stripe.com/c/pay/cs_test_extra' }
+    }
+    try {
+      const checkout = createPlanCheckout({ tenantId: 'tenant-1', userId: 'user-1', email: 'ana@empresa.com', planId: 'extra_200' })
+      if (expected) {
+        await assert.rejects(checkout, expected, label)
+        assert.equal(stripeCalls.length, 0)
+      } else {
+        assert.deepEqual(await checkout, { url: 'https://checkout.stripe.com/c/pay/cs_test_extra' })
+        const params = stripeCalls[0]
+        assert.equal(params.line_items?.[0]?.price_data?.unit_amount, 20000)
+        assert.equal(params.line_items?.[0]?.price_data?.currency, 'mxn')
+        assert.deepEqual(params.metadata, { tenant_id: 'tenant-1', plan_id: 'extra_200', plan_kind: 'extra', user_id: 'user-1' })
+        assert.match(String(params.success_url), /\?pago=extra$/)
+      }
+    } finally {
+      sessions.create = originalCreate
+      supabase.restore()
+    }
+  }
+})
+
+test('a paid extra pack adds its conversations once and never touches the plan', async () => {
+  const seen = new Set<string>()
+  const log = console.log
+  console.log = () => {}
+  const supabase = fakeSupabase((call) => {
+    if (call.table === 'stripe_events' && call.method === 'POST') {
+      const id = String(call.body?.id)
+      if (seen.has(id)) return { status: 409, body: { code: '23505', message: 'duplicate key value' } }
+      seen.add(id)
+      return { status: 201 }
+    }
+    if (call.table === 'plans') return { body: [extraPack] }
+    // Another event for the same payment (async_payment_succeeded): the session is unique
+    if (call.table === 'conversation_credits' && call.method === 'POST' && supabase.calls.filter((c) => c.table === 'conversation_credits').length > 1) {
+      return { status: 409, body: { code: '23505', message: 'duplicate key value' } }
+    }
+    return undefined
+  })
+  try {
+    const metadata = { tenant_id: 'tenant-1', plan_id: 'extra_200', plan_kind: 'extra', user_id: 'user-1' }
+    const first = signedCheckoutEvent('evt_extra', { id: 'cs_extra_1', metadata })
+    await handleStripeWebhook(first.body, first.signature)
+    await handleStripeWebhook(first.body, first.signature)
+    const again = signedCheckoutEvent('evt_extra_async', { id: 'cs_extra_1', metadata })
+    await handleStripeWebhook(again.body, again.signature)
+
+    const credits = supabase.calls.filter((call) => call.table === 'conversation_credits' && call.method === 'POST')
+    assert.equal(credits.length, 2, 'the repeated event is stopped before; the second event reaches the unique session')
+    assert.deepEqual(credits[0].body, { tenant_id: 'tenant-1', plan_id: 'extra_200', conversations: 500, stripe_session_id: 'cs_extra_1', purchased_by: 'user-1' })
+    assert.ok(!supabase.calls.some((call) => call.table === 'subscriptions'), 'the plan is not changed')
+    assert.ok(!supabase.calls.some((call) => call.table === 'billing_emails'))
+  } finally {
+    supabase.restore()
+    console.log = log
   }
 })
