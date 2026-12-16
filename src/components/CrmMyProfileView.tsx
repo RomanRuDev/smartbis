@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
-import { User, Mail, Building2, Shield, Calendar, Key, Pencil, X, Check, Lock, Package, Sparkles, Infinity as InfinityIcon } from 'lucide-react'
+import { User, Mail, Building2, Shield, Calendar, Key, Pencil, X, Check, Lock, Package, Sparkles, MessageSquarePlus, Infinity as InfinityIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { getBillingStatus, requestPasswordReset, startPlanCheckout, type BillingStatus } from '@/lib/api'
-import { PRICING_PLANS } from '@/lib/plans'
+import { EXTRA_CONVERSATION_PACKS, PRICING_PLANS } from '@/lib/plans'
 import PlanCard from '@/components/PlanCard'
 
 type CrmMyProfileViewProps = {
@@ -14,6 +14,9 @@ type CrmMyProfileViewProps = {
   memberSince?: string
   openPlansRequest?: number
   onPlansRequestHandled?: () => void
+  // The low-conversations banner opens the extra conversations window
+  openExtrasRequest?: number
+  onExtrasRequestHandled?: () => void
   onBillingStatusChange?: (status: BillingStatus) => void
 }
 
@@ -33,11 +36,12 @@ function formatDate(iso: string) {
   return new Intl.DateTimeFormat('es-MX', { day: 'numeric', month: 'long', year: 'numeric' }).format(date)
 }
 
-// Stripe sends the customer back with "?pago=exitoso" or "?pago=cancelado"
+// Stripe sends the customer back with "?pago=exitoso" (a plan), "?pago=extra"
+// (extra conversations) or "?pago=cancelado"
 function readPaymentReturn() {
   if (typeof window === 'undefined') return null
   const value = new URLSearchParams(window.location.search).get('pago')
-  return value === 'exitoso' || value === 'cancelado' ? value : null
+  return value === 'exitoso' || value === 'extra' || value === 'cancelado' ? value : null
 }
 
 export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
@@ -50,6 +54,8 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
     memberSince = '01/01/2025',
     openPlansRequest = 0,
     onPlansRequestHandled,
+    openExtrasRequest = 0,
+    onExtrasRequestHandled,
     onBillingStatusChange,
   } = props
   const defaultName = displayName || userEmail?.split('@')[0] || 'Usuario'
@@ -69,6 +75,7 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
   const [billing, setBilling] = useState<BillingStatus | null>(null)
   const [billingError, setBillingError] = useState('')
   const [showPlansModal, setShowPlansModal] = useState(false)
+  const [showExtrasModal, setShowExtrasModal] = useState(false)
   const [checkoutPlanId, setCheckoutPlanId] = useState('')
   const [checkoutError, setCheckoutError] = useState('')
   const [paymentReturn, setPaymentReturn] = useState(readPaymentReturn)
@@ -96,17 +103,33 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
   }, [openPlansRequest, billing, userRole, onPlansRequestHandled])
 
   useEffect(() => {
+    if (!openExtrasRequest || !billing) return
+    if (userRole === 'owner' && billing.kind !== 'unlimited' && billing.active) {
+      setCheckoutError('')
+      setShowPlansModal(false)
+      setShowExtrasModal(true)
+    }
+    onExtrasRequestHandled?.()
+  }, [openExtrasRequest, billing, userRole, onExtrasRequestHandled])
+
+  useEffect(() => {
     if (paymentReturn) window.history.replaceState(null, '', window.location.pathname)
     let cancelled = false
     let timer: number | undefined
     // Stripe confirms the payment to the server a few seconds after the return:
-    // the status is asked again until the paid plan shows up
-    let attempts = paymentReturn === 'exitoso' ? 10 : 0
+    // the status is asked again until the paid plan (or the extra balance) shows up
+    let attempts = paymentReturn === 'exitoso' || paymentReturn === 'extra' ? 10 : 0
+    let firstExtra: number | null = null
     const poll = async () => {
       const status = await loadBilling()
       if (cancelled) return
-      const paid = status?.kind === 'paid' && status.active
-      if (!paid && attempts-- > 0) timer = window.setTimeout(() => void poll(), 3000)
+      const extra = status && status.kind !== 'unlimited' ? status.extraConversations : 0
+      firstExtra ??= extra
+      // A balance bought before also shows at first: wait for it to grow, or a few tries
+      const done = paymentReturn === 'extra'
+        ? extra > firstExtra || (extra > 0 && attempts < 7)
+        : status?.kind === 'paid' && status.active
+      if (!done && attempts-- > 0) timer = window.setTimeout(() => void poll(), 3000)
     }
     void poll()
     return () => {
@@ -122,6 +145,8 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
   const canBuyPlan =
     userRole === 'owner' && Boolean(billing) && billing?.kind !== 'unlimited' && !(billing?.kind === 'paid' && billing.active)
   const buyLabel = billing?.kind === 'paid' ? 'Renovar paquete' : 'Mejorar paquete'
+  // Extra conversations add to an active plan (the free trial, basic or premium)
+  const canBuyExtras = userRole === 'owner' && billing?.kind !== undefined && billing.kind !== 'unlimited' && billing.active
   const currentPlanTitle =
     billing?.kind === 'trial' ? 'Paquete gratis · 30 días' : billing?.kind === 'paid' ? billing.planName : 'Plan ilimitado'
 
@@ -287,6 +312,12 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
                 ? '¡Pago recibido! Tu paquete ya está activo.'
                 : 'Recibimos tu pago. Estamos activando tu paquete; puede tardar unos segundos.'}
             </div>
+          ) : paymentReturn === 'extra' ? (
+            <div className="mt-6 rounded-[14px] border border-emerald-400/25 bg-emerald-400/10 px-4 py-3 text-[13px] text-emerald-100">
+              {billing && billing.kind !== 'unlimited' && billing.extraConversations > 0
+                ? `¡Pago recibido! Tienes ${billing.extraConversations.toLocaleString('es-MX')} conversaciones extra disponibles.`
+                : 'Recibimos tu pago. Estamos agregando tus conversaciones extra; puede tardar unos segundos.'}
+            </div>
           ) : paymentReturn === 'cancelado' ? (
             <div className="mt-6 flex items-start justify-between gap-3 rounded-[14px] border border-amber-400/25 bg-amber-400/10 px-4 py-3 text-[13px] text-amber-100">
               <span>El pago no se completó y no se hizo ningún cargo. Puedes intentarlo de nuevo cuando quieras.</span>
@@ -339,7 +370,8 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
                     <div>
                       <p className="text-[11.5px] text-slate-400">Conversaciones del bot</p>
                       <p className="text-[14px] font-semibold text-slate-100">
-                        {billing.conversationsUsed} de {billing.conversationsLimit}
+                        {/* Past the plan's limit the conversations come from the extra balance */}
+                        {Math.min(billing.conversationsUsed, billing.conversationsLimit)} de {billing.conversationsLimit}
                       </p>
                       <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[#123150]">
                         <div
@@ -354,6 +386,17 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
                       </div>
                     </div>
                   ) : null}
+                  {billing.extraConversations > 0 ? (
+                    <div>
+                      <p className="text-[11.5px] text-slate-400">Conversaciones extra disponibles</p>
+                      <p className="text-[14px] font-semibold text-slate-100">{billing.extraConversations.toLocaleString('es-MX')}</p>
+                      <p className="mt-0.5 text-[11.5px] text-slate-400">
+                        {billing.active
+                          ? 'No vencen. Se usan cuando se agotan las de tu paquete.'
+                          : 'Se conservan. Se vuelven a usar al reactivar tu paquete.'}
+                      </p>
+                    </div>
+                  ) : null}
                 </div>
 
                 {!billing.active ? (
@@ -362,18 +405,35 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
                   </p>
                 ) : null}
 
-                {canBuyPlan ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCheckoutError('')
-                      setShowPlansModal(true)
-                    }}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-[14px] bg-[#1090D0] px-5 py-3 text-[13.5px] font-bold text-white shadow-lg shadow-[#1090D0]/20 transition hover:bg-[#0c79ae] sm:w-auto sm:self-start"
-                  >
-                    <Sparkles className="h-4 w-4" />
-                    {buyLabel}
-                  </button>
+                {canBuyPlan || canBuyExtras ? (
+                  <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap">
+                    {canBuyPlan ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCheckoutError('')
+                          setShowPlansModal(true)
+                        }}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-[14px] bg-[#1090D0] px-5 py-3 text-[13.5px] font-bold text-white shadow-lg shadow-[#1090D0]/20 transition hover:bg-[#0c79ae] sm:w-auto"
+                      >
+                        <Sparkles className="h-4 w-4" />
+                        {buyLabel}
+                      </button>
+                    ) : null}
+                    {canBuyExtras ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCheckoutError('')
+                          setShowExtrasModal(true)
+                        }}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-[14px] border border-[#1090D0]/50 bg-[#1090D0]/10 px-5 py-3 text-[13.5px] font-bold text-[#7fd0f2] transition hover:bg-[#1090D0]/20 hover:text-white sm:w-auto"
+                      >
+                        <MessageSquarePlus className="h-4 w-4" />
+                        Comprar más conversaciones
+                      </button>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
             )}
@@ -417,6 +477,58 @@ export default function CrmMyProfileView(props: CrmMyProfileViewProps) {
                     buttonLabel={checkoutPlanId === plan.planId ? 'Abriendo pago seguro...' : 'Pagar con tarjeta'}
                     busy={checkoutPlanId === plan.planId}
                     onSelect={() => void buyPlan(plan.planId)}
+                  />
+                ))}
+              </div>
+              {checkoutError ? (
+                <div className="mt-5 rounded-[14px] border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-200">
+                  {checkoutError}
+                </div>
+              ) : null}
+              <p className="mt-5 flex items-center justify-center gap-1.5 text-center text-[11.5px] text-slate-400">
+                <Lock className="h-3.5 w-3.5" />
+                Pago seguro procesado por Stripe. Smartbis no guarda los datos de tu tarjeta.
+              </p>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {showExtrasModal && billing && billing.kind !== 'unlimited' ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+          <div className="flex max-h-[92vh] w-full max-w-xl flex-col overflow-hidden rounded-[22px] border border-[#1a3a5a] bg-[#0f3151] shadow-2xl shadow-black/50">
+            <div className="flex items-start justify-between gap-3 border-b border-[#1a3a5a] px-5 py-4">
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-400">Conversaciones extra</p>
+                <h3 className="mt-1 text-[17px] font-bold text-slate-50">{currentPlanTitle}</h3>
+                <p className="mt-1 text-[12px] text-slate-400">
+                  Usadas {Math.min(billing.conversationsUsed, billing.conversationsLimit)} de {billing.conversationsLimit}
+                  {billing.extraConversations > 0 ? ` · ${billing.extraConversations.toLocaleString('es-MX')} extra disponibles` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowExtrasModal(false)}
+                disabled={Boolean(checkoutPlanId)}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-400 transition hover:bg-[#0b2641] hover:text-slate-100"
+              >
+                <X className="h-4.5 w-4.5" />
+              </button>
+            </div>
+
+            <div className="overflow-y-auto px-5 py-6">
+              <p className="mb-5 text-center text-[13px] leading-relaxed text-slate-300">
+                Agrega conversaciones a tu bot con un pago único. No vencen: se usan cuando se agotan las de tu paquete y las que no uses pasan al siguiente mes, mientras tu paquete esté activo.
+              </p>
+              <div className="flex flex-wrap justify-center gap-5">
+                {EXTRA_CONVERSATION_PACKS.map((pack) => (
+                  <PlanCard
+                    key={pack.planId}
+                    plan={pack}
+                    showTrial={false}
+                    buttonLabel={checkoutPlanId === pack.planId ? 'Abriendo pago seguro...' : 'Comprar'}
+                    busy={checkoutPlanId === pack.planId}
+                    onSelect={() => void buyPlan(pack.planId)}
                   />
                 ))}
               </div>

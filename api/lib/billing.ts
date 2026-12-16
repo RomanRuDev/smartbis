@@ -95,6 +95,21 @@ async function getRolloverConversations(subscriptionId: string): Promise<number>
   return Math.max(0, Number(row?.rollover_conversations || 0))
 }
 
+// Extra conversations bought apart from the plan (extra_1000, extra_200): they
+// never expire and are used once the plan's are spent, while the plan is active.
+// A failed lookup counts as none, so the bot never answers past the limit for it.
+export async function getExtraConversations(tenantId: string): Promise<number> {
+  try {
+    const [row] = await restRequest<Array<{ available: number | null }>>('tenant_extra_conversations', {
+      query: { select: 'available', tenant_id: `eq.${tenantId}`, limit: '1' },
+    })
+    return Math.max(0, Number(row?.available || 0))
+  } catch (error) {
+    console.error('[billing] no se pudo leer el saldo de conversaciones extra', { tenantId, error: error instanceof Error ? error.message : error })
+    return 0
+  }
+}
+
 async function isContactCounted(tenantId: string, contactId: string, periodStart: string) {
   const rows = await restRequest<Array<{ id: number }>>('bot_conversations', {
     query: {
@@ -134,7 +149,9 @@ export async function checkBotAllowance(tenantId: string, contactId: string, pag
   if (await isContactCounted(tenantId, contactId, periodStart)) return { allowed: true, record: null }
   const rollover = status.plan_id === TRIAL_PLAN_ID ? 0 : await getRolloverConversations(status.subscription_id)
   const availableConversations = Number(status.conversations_limit) + rollover
-  if (Number(status.conversations_used) >= availableConversations) return { allowed: false, reason: 'limit' }
+  // The plan's conversations first; once spent, the extra ones bought apart
+  const usesExtra = Number(status.conversations_used) >= availableConversations
+  if (usesExtra && (await getExtraConversations(tenantId)) <= 0) return { allowed: false, reason: 'limit' }
 
   return {
     allowed: true,
@@ -143,7 +160,7 @@ export async function checkBotAllowance(tenantId: string, contactId: string, pag
       if (await isContactCounted(tenantId, contactId, periodStart)) return
       await restRequest('bot_conversations', {
         method: 'POST',
-        body: { tenant_id: tenantId, page_id: pageId, contact_id: contactId },
+        body: { tenant_id: tenantId, page_id: pageId, contact_id: contactId, ...(usesExtra ? { uses_extra: true } : {}) },
         headers: { Prefer: 'return=minimal' },
       })
     },
@@ -163,6 +180,8 @@ export type BillingStatus =
       periodEnd: string
       conversationsUsed: number
       conversationsLimit: number
+      // Bought apart from the plan, not expired yet; used after the plan's
+      extraConversations: number
     }
 
 type SubscriptionRow = {
@@ -212,6 +231,7 @@ export async function getTenantBillingStatus(tenantId: string, now = new Date())
     periodEnd: source.current_period_end,
     conversationsUsed: Number(current?.conversations_used || 0),
     conversationsLimit: Number(current?.conversations_limit ?? plan?.conversations ?? 0) + rollover,
+    extraConversations: await getExtraConversations(tenantId),
   }
 }
 
@@ -235,11 +255,18 @@ export async function createPlanCheckout(input: { tenantId: string; userId: stri
   if (status.kind === 'unlimited') throw new AppError(403, 'Tu cuenta ya tiene el plan ilimitado.', 'plan_unlimited')
 
   const plan = await getPlan(input.planId)
-  if (!plan || !plan.is_active || plan.kind !== 'base' || plan.price_cents <= 0 || !plan.duration_days) {
+  const isExtra = plan?.kind === 'extra'
+  const sellable = plan && plan.is_active && plan.price_cents > 0 && plan.conversations > 0 &&
+    (isExtra || (plan.kind === 'base' && plan.duration_days))
+  if (!plan || !sellable) {
     throw new AppError(400, 'Ese paquete no está disponible.', 'plan_unavailable')
   }
+  // Extra conversations add to a plan: they are sold only while one is active
+  if (isExtra && !status.active) {
+    throw new AppError(403, 'Necesitas un paquete activo para comprar conversaciones extra.', 'plan_required')
+  }
 
-  const metadata = { tenant_id: input.tenantId, plan_id: plan.id, user_id: input.userId }
+  const metadata = { tenant_id: input.tenantId, plan_id: plan.id, plan_kind: plan.kind, user_id: input.userId }
   const session = await getStripe().checkout.sessions.create({
     mode: 'payment',
     locale: 'es',
@@ -252,13 +279,15 @@ export async function createPlanCheckout(input: { tenantId: string; userId: stri
         unit_amount: plan.price_cents,
         product_data: {
           name: `Smartbis · ${plan.name}`,
-          description: `${plan.conversations} conversaciones del bot por ${plan.duration_days} días`,
+          description: isExtra
+            ? `${plan.conversations} conversaciones extra del bot. No vencen: se usan cuando se agotan las de tu paquete, mientras esté activo.`
+            : `${plan.conversations} conversaciones del bot por ${plan.duration_days} días`,
         },
       },
     }],
     metadata,
     payment_intent_data: { metadata },
-    success_url: `${appPublicUrl()}/?pago=exitoso`,
+    success_url: `${appPublicUrl()}/?pago=${isExtra ? 'extra' : 'exitoso'}`,
     cancel_url: `${appPublicUrl()}/?pago=cancelado`,
   })
   if (!session.url) throw new Error('Stripe no devolvió la página de pago')
@@ -320,6 +349,29 @@ export async function activatePaidPlan(
   return { planName: plan.name, periodEnd: end }
 }
 
+// Adds a paid pack of extra conversations. The Stripe session is unique in the
+// table, so the same payment never adds twice
+export async function addExtraConversations(input: { tenantId: string; planId: string; sessionId: string; userId?: string }) {
+  const plan = await getPlan(input.planId)
+  if (!plan || plan.kind !== 'extra' || plan.conversations <= 0) throw new Error(`El paquete extra "${input.planId}" no existe en plans`)
+  try {
+    await restRequest('conversation_credits', {
+      method: 'POST',
+      body: {
+        tenant_id: input.tenantId,
+        plan_id: plan.id,
+        conversations: plan.conversations,
+        stripe_session_id: input.sessionId,
+        ...(input.userId ? { purchased_by: input.userId } : {}),
+      },
+      headers: { Prefer: 'return=minimal' },
+    })
+  } catch (error) {
+    if (!isUniqueViolation(error)) throw error
+  }
+  return { planName: plan.name, conversations: plan.conversations }
+}
+
 // Each Stripe event is applied once: its id is recorded before the work and
 // removed if the work fails, so Stripe's retry can apply it again
 async function claimStripeEvent(event: Stripe.Event) {
@@ -377,6 +429,19 @@ export async function handleStripeWebhook(rawBody: Buffer | undefined, signature
   }
 
   if (!(await claimStripeEvent(event))) return
+
+  // A pack of extra conversations adds to the balance; it does not touch the plan
+  if (session.metadata?.plan_kind === 'extra') {
+    try {
+      const added = await addExtraConversations({ tenantId, planId, sessionId: session.id, userId: session.metadata?.user_id || undefined })
+      console.log(`[billing] ${added.conversations} conversaciones extra (${planId}) para tenant ${tenantId} (sesión ${session.id})`)
+    } catch (error) {
+      await restRequest('stripe_events', { method: 'DELETE', query: { id: `eq.${event.id}` } }).catch(() => {})
+      throw error
+    }
+    return
+  }
+
   let activated: { planName: string; periodEnd: string }
   try {
     activated = await activatePaidPlan({

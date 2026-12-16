@@ -69,12 +69,30 @@ function getStoredToken() {
   return window.localStorage.getItem(TOKEN_KEY) || ''
 }
 
+// The low-conversations banner closed by the user stays closed until the next
+// sign-in: every login (and logout) shows it again
+const LOW_CONVERSATIONS_DISMISSED_KEY = 'smartbis.lowConversationsBanner.dismissed'
+
+function forgetLowConversationsDismissal() {
+  try { window.localStorage.removeItem(LOW_CONVERSATIONS_DISMISSED_KEY) } catch { /* storage unavailable */ }
+}
+
+export function isLowConversationsBannerDismissed() {
+  try { return window.localStorage.getItem(LOW_CONVERSATIONS_DISMISSED_KEY) === '1' } catch { return false }
+}
+
+export function dismissLowConversationsBanner() {
+  try { window.localStorage.setItem(LOW_CONVERSATIONS_DISMISSED_KEY, '1') } catch { /* closes for this visit only */ }
+}
+
 export function saveStoredToken(token: string) {
   window.localStorage.setItem(TOKEN_KEY, token)
+  forgetLowConversationsDismissal()
 }
 
 export function clearStoredToken() {
   window.localStorage.removeItem(TOKEN_KEY)
+  forgetLowConversationsDismissal()
 }
 
 // An API error with the server's status and code ("email_not_confirmed",
@@ -169,6 +187,8 @@ export type BillingStatus =
       periodEnd: string
       conversationsUsed: number
       conversationsLimit: number
+      // Bought apart from the plan; they never expire and are used after the plan's
+      extraConversations: number
     }
 
 export async function getBillingStatus() {

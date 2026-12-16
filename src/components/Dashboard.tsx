@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-  import { FilePlus2, Save, Trash2, Bot, Download, PackageCheck, Clock, RefreshCw, PlayCircle, AlertCircle, CheckCircle2 } from 'lucide-react'
+  import { FilePlus2, Save, Trash2, Bot, Download, PackageCheck, Clock, RefreshCw, PlayCircle, AlertCircle, AlertTriangle, CheckCircle2, MessageSquarePlus, X } from 'lucide-react'
 import DashboardChatPanel from '@/components/DashboardChatPanel'
 import CrmFloatingNav from '@/components/CrmFloatingNav'
 import CrmChatsView from '@/components/CrmChatsView'
@@ -24,6 +24,8 @@ import {
   retryMetaPageList,
   getMetaStatus,
   getBillingStatus,
+  isLowConversationsBannerDismissed,
+  dismissLowConversationsBanner,
   listMetaChats,
   getMetaChatDetail,
   sendMetaManual,
@@ -38,6 +40,10 @@ import {
   type BillingStatus,
 } from '@/lib/api'
 import { useMetaCrmStore, type CrmPage } from '@/store/useMetaCrmStore'
+
+// Below this many of the plan's conversations left, the yellow banner offers more
+const LOW_CONVERSATIONS_THRESHOLD = 100
+const LOW_CONVERSATIONS_REMINDER = 'No dejes de responder a tus clientes antes de tu renovación.'
 
 type WorkspaceTab = 'chat' | 'prompt' | 'documents'
 
@@ -120,6 +126,9 @@ export default function Dashboard({
   const [metaStatus, setMetaStatus] = useState<MetaStatusResponse>(initMetaStatus())
   const [billingStatus, setBillingStatus] = useState<BillingStatus | null>(null)
   const [plansModalRequest, setPlansModalRequest] = useState(0)
+  const [extrasModalRequest, setExtrasModalRequest] = useState(0)
+  // Closed by the user: hidden until the next sign-in
+  const [lowConversationsDismissed, setLowConversationsDismissed] = useState(isLowConversationsBannerDismissed)
   const [metaChats, setMetaChats] = useState<MetaChatItem[]>([])
   const [selectedPSID, setSelectedPSID] = useState<string | null>(null)
   const [selectedMessages, setSelectedMessages] = useState<MetaMessageRow[]>([])
@@ -635,6 +644,23 @@ export default function Dashboard({
     && !billingStatus.active
   const canPurchasePlan = user.posRole === 'owner'
 
+  // Fewer than 100 of the plan's conversations left this period (the extra ones
+  // bought apart are told apart, since the bot keeps answering with them)
+  const planConversationsLeft = billingStatus && billingStatus.kind !== 'unlimited' && billingStatus.active
+    ? Math.max(0, billingStatus.conversationsLimit - billingStatus.conversationsUsed)
+    : null
+  const extraConversationsLeft = billingStatus && billingStatus.kind !== 'unlimited' ? billingStatus.extraConversations : 0
+  const showLowConversations = !hasExpiredPlan && !lowConversationsDismissed &&
+    planConversationsLeft !== null && planConversationsLeft < LOW_CONVERSATIONS_THRESHOLD
+  const formatCount = (count: number) => count.toLocaleString('es-MX')
+  const lowConversationsMessage = planConversationsLeft === null
+    ? ''
+    : planConversationsLeft > 0
+      ? `${planConversationsLeft === 1 ? 'Te queda 1 conversación' : `Te quedan ${formatCount(planConversationsLeft)} conversaciones`} de tu paquete.${extraConversationsLeft > 0 ? ` Además tienes ${formatCount(extraConversationsLeft)} extra.` : ` ${LOW_CONVERSATIONS_REMINDER}`}`
+      : extraConversationsLeft > 0
+        ? `Se agotaron las conversaciones de tu paquete. Tu bot sigue respondiendo con tus ${formatCount(extraConversationsLeft)} conversaciones extra.`
+        : `Se agotaron las conversaciones de tu paquete: tu bot ya no responde a clientes nuevos. ${LOW_CONVERSATIONS_REMINDER}`
+
   return (
     <main className="flex h-screen w-screen flex-col overflow-hidden bg-[#0c2a47] text-white">
       {hasExpiredPlan ? (
@@ -662,6 +688,46 @@ export default function Dashboard({
                 Ver paquetes
               </button>
             ) : null}
+          </div>
+        </div>
+      ) : null}
+      {showLowConversations ? (
+        <div role="status" className="z-40 flex w-full shrink-0 items-center border-b border-amber-500/40 bg-amber-300 px-4 py-2.5 text-amber-950 sm:px-6">
+          <div className="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-x-4 gap-y-2">
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-900" />
+              <p className="text-[12px] leading-5 sm:text-[13px]">
+                <span className="font-bold">{lowConversationsMessage}</span>{' '}
+                {canPurchasePlan ? null : 'Pide al propietario de la cuenta que compre más conversaciones.'}
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {canPurchasePlan ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCrmPage('myprofile')
+                    setExtrasModalRequest((request) => request + 1)
+                  }}
+                  className="inline-flex items-center gap-2 rounded-md bg-[#1090D0] px-3 py-1.5 text-xs font-bold text-white transition hover:bg-[#0c79ae] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1090D0] focus-visible:ring-offset-2 focus-visible:ring-offset-amber-300"
+                >
+                  <MessageSquarePlus className="h-4 w-4" />
+                  Comprar más conversaciones aquí
+                </button>
+              ) : null}
+              <button
+                type="button"
+                aria-label="Cerrar aviso"
+                title="Cerrar aviso"
+                onClick={() => {
+                  dismissLowConversationsBanner()
+                  setLowConversationsDismissed(true)
+                }}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-amber-950 transition hover:bg-amber-400/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-950"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
         </div>
       ) : null}
@@ -750,6 +816,8 @@ export default function Dashboard({
                 memberSince={new Date().toLocaleDateString('es-MX')}
                 openPlansRequest={plansModalRequest}
                 onPlansRequestHandled={() => setPlansModalRequest(0)}
+                openExtrasRequest={extrasModalRequest}
+                onExtrasRequestHandled={() => setExtrasModalRequest(0)}
                 onBillingStatusChange={setBillingStatus}
               />
             ) : crmPage === 'accounts' ? (
