@@ -112,6 +112,7 @@ export interface PSIDProfile {
 function configPath(tenantId: string) { return path.join(DATA_DIR, `config_${safe(tenantId)}.json`) }
 function messagesPath(tenantId: string) { return path.join(DATA_DIR, `messages_${safe(tenantId)}.json`) }
 function referralsPath(tenantId: string) { return path.join(DATA_DIR, `referrals_${safe(tenantId)}.json`) }
+function syncedAdsPath(tenantId: string) { return path.join(DATA_DIR, `ads_${safe(tenantId)}.json`) }
 function safe(s: string) { return String(s || 'default').replace(/[^A-Za-z0-9_\-]/g, '_') }
 
 function readJSON<T>(file: string, fallback: T): T {
@@ -263,15 +264,85 @@ async function storeReferral(tenantId: string, psid: string, rawReferral: any): 
   return referral
 }
 
-function referralContextText(referral?: MetaReferral): string {
+// =========================
+// Anuncios sincronizados (índice por ID)
+// =========================
+export type MetaAdSummary = {
+  id: string
+  name: string
+  status: string
+  campaign?: string
+  title?: string
+  body?: string
+  description?: string
+  callToAction?: string
+}
+
+/** Se reescribe en cada sincronización, igual que anuncios.md. */
+export function saveSyncedAds(tenantId: string, ads: MetaAdSummary[], syncedAt = nowISO()): void {
+  const byId: Record<string, MetaAdSummary> = {}
+  for (const ad of ads) if (ad.id) byId[ad.id] = ad
+  writeJSON(syncedAdsPath(tenantId), { syncedAt, ads: byId })
+}
+
+export function getSyncedAd(tenantId: string, adId?: string): MetaAdSummary | undefined {
+  if (!adId) return undefined
+  const data = readJSON<{ ads?: Record<string, MetaAdSummary> }>(syncedAdsPath(tenantId), {})
+  return data.ads?.[adId]
+}
+
+/** Agrega un anuncio consultado al vuelo sin tocar los demás. */
+export function addSyncedAd(tenantId: string, ad: MetaAdSummary): void {
+  const data = readJSON<{ syncedAt?: string; ads?: Record<string, MetaAdSummary> }>(syncedAdsPath(tenantId), {})
+  writeJSON(syncedAdsPath(tenantId), { ...data, ads: { ...(data.ads || {}), [ad.id]: ad } })
+}
+
+// "·" separa los campos que lee adSearchText; no debe aparecer dentro de un valor
+const contextValue = (value: string | undefined, max: number) =>
+  String(value || '').replace(/·/g, ',').replace(/\s+/g, ' ').trim().slice(0, max)
+
+/**
+ * Contexto del anuncio de origen para el agente. La primera línea lleva los
+ * campos con que se busca el producto en los documentos (títulos, no el texto
+ * largo); las siguientes, lo que dice el anuncio sincronizado, solo para el modelo.
+ */
+export function buildReferralContext(referral?: MetaReferral, syncedAd?: MetaAdSummary): string {
   if (!referral) return ''
+  const titles: string[] = []
+  const addTitle = (value?: string) => {
+    const title = contextValue(value, 300)
+    if (title && !titles.some((known) => known.toLowerCase() === title.toLowerCase())) titles.push(title)
+  }
+  addTitle(referral.ads_context_data?.ad_title)
+  addTitle(syncedAd?.title?.split('\n')[0])
+  if (!titles.length) addTitle(syncedAd?.name)
+
   const fields = [
-    referral.ad_id && `ID de anuncio ${referral.ad_id}`,
-    referral.ads_context_data?.ad_title && `anuncio ${referral.ads_context_data.ad_title}`,
-    referral.ads_context_data?.product_id && `producto ${referral.ads_context_data.product_id}`,
-    referral.ref && `referencia ${referral.ref}`,
+    referral.ad_id && `ID de anuncio ${contextValue(referral.ad_id, 100)}`,
+    ...titles.map((title) => `anuncio ${title}`),
+    referral.ads_context_data?.product_id && `producto ${contextValue(referral.ads_context_data.product_id, 100)}`,
+    referral.ref && `referencia ${contextValue(referral.ref, 300)}`,
   ].filter(Boolean)
-  return fields.length ? `El cliente llegó desde este anuncio. Usa su ID y título para buscar la ficha correspondiente en anuncios.md; interpreta preguntas breves (por ejemplo, “precio”) respecto al producto o tema anunciado y busca además en el catálogo. El anuncio sirve para identificar qué buscar, no para afirmar precio ni disponibilidad: ${fields.join(' · ')}` : ''
+  if (!fields.length) return ''
+
+  const details = syncedAd ? [
+    syncedAd.name && `Nombre interno del anuncio: ${contextValue(syncedAd.name, 300)}`,
+    syncedAd.campaign && `Campaña: ${contextValue(syncedAd.campaign, 300)}`,
+    syncedAd.status && `Estado del anuncio: ${contextValue(syncedAd.status, 40)}`,
+    syncedAd.body && `Texto del anuncio: ${contextValue(syncedAd.body, 1500)}`,
+    syncedAd.description && `Descripción del anuncio: ${contextValue(syncedAd.description, 600)}`,
+  ].filter(Boolean) : []
+
+  const head = `El cliente llegó desde este anuncio. Usa su ID y título para buscar la ficha correspondiente en anuncios.md; interpreta preguntas breves (por ejemplo, “más info” o “precio”) respecto al producto o tema anunciado y busca además en el catálogo. El anuncio sirve para identificar qué buscar, no para afirmar precio ni disponibilidad: ${fields.join(' · ')}`
+  return details.length ? `${head}\n${details.join('\n')}` : head
+}
+
+async function referralContextText(cfg: TenantMetaConfig, referral?: MetaReferral): Promise<string> {
+  let syncedAd: MetaAdSummary | undefined
+  try { syncedAd = getSyncedAd(cfg.tenantId, referral?.ad_id) } catch {}
+  // Anuncio nuevo, aún no sincronizado: se pide a Meta una sola vez
+  if (!syncedAd && referral?.ad_id) syncedAd = await lookupAndStoreAd(cfg, referral.ad_id)
+  return buildReferralContext(referral, syncedAd)
 }
 
 export async function getMessagesByPSID(tenantId: string, psid: string): Promise<MetaMessageRow[]> {
@@ -730,7 +801,7 @@ async function replyToPendingMessages(tenantId: string, psid: string, generation
       message: text,
       history: llmHistory,
       topicHistory,
-      referralContext: referralContextText(referral),
+      referralContext: await referralContextText(cfg, referral),
       psid,
       triggerMessageId: mid,
     }, { autocuratorEnabled: cfg.autocuratorEnabled })
@@ -1142,7 +1213,7 @@ export function hasAdsReadPermission(tokenInfo: DebugTokenInfo | null): boolean 
 }
 
 export async function fetchCurrentPageAds(cfg: TenantMetaConfig): Promise<{
-  ads: Array<{ id: string; name: string; status: string; campaign?: string; title?: string; body?: string; description?: string; callToAction?: string }>
+  ads: MetaAdSummary[]
   accountsChecked: number
 }> {
   const token = String(cfg.adsUserToken || cfg.userLongLivedToken || '').trim()
@@ -1186,51 +1257,99 @@ export async function fetchCurrentPageAds(cfg: TenantMetaConfig): Promise<{
     'PENDING_REVIEW', 'PREAPPROVED', 'PENDING_BILLING_INFO', 'ARCHIVED',
   ]
   const effectiveStatuses = JSON.stringify(syncedStatuses)
-  const ads: Array<{ id: string; name: string; status: string; campaign?: string; title?: string; body?: string; description?: string; callToAction?: string }> = []
+  const ads: MetaAdSummary[] = []
 
   for (const account of accounts) {
     const accountId = String(account?.id || '')
     if (!accountId) continue
     const adsUrl = new URL(`${GRAPH_BASE}/${accountId}/ads`)
-    adsUrl.searchParams.set('fields', 'id,name,status,effective_status,campaign{name},creative{id,name,title,body,call_to_action_type,actor_id,object_story_id,effective_object_story_id,object_story_spec,asset_feed_spec}')
+    adsUrl.searchParams.set('fields', AD_FIELDS)
     adsUrl.searchParams.set('effective_status', effectiveStatuses)
     adsUrl.searchParams.set('limit', '100')
     adsUrl.searchParams.set('access_token', token)
     const accountAds = await graphGet(adsUrl)
     for (const ad of accountAds) {
-      const creative = ad?.creative || {}
-      const storySpec = creative.object_story_spec || {}
-      const pageId = String(cfg.pageId || '')
-      const storyId = String(creative.effective_object_story_id || creative.object_story_id || '')
-      const belongsToPage = !pageId || String(creative.actor_id || '') === pageId
-        || String(storySpec.page_id || '') === pageId || storyId.startsWith(`${pageId}_`)
-      if (!belongsToPage) continue
-
-      const linkData = storySpec.link_data || {}
-      const videoData = storySpec.video_data || {}
-      const photoData = storySpec.photo_data || {}
-      const dynamic = creative.asset_feed_spec || {}
-      const collect = (values: any[]) => Array.from(new Set(values.flatMap((value) => {
-        if (typeof value === 'string') return [value.trim()]
-        if (Array.isArray(value)) return value.map((item) => typeof item === 'string' ? item.trim() : String(item?.text || '').trim())
-        return []
-      }).filter(Boolean))).join('\n')
-
-      ads.push({
-        id: String(ad?.id || ''),
-        name: String(ad?.name || creative.name || 'Anuncio sin nombre'),
-        status: String(ad?.effective_status || ad?.status || 'UNKNOWN'),
-        campaign: String(ad?.campaign?.name || ''),
-        title: collect([creative.title, linkData.name, videoData.title, photoData.title, dynamic.titles]),
-        body: collect([creative.body, linkData.message, videoData.message, photoData.caption, dynamic.bodies]),
-        description: collect([linkData.description, videoData.link_description, dynamic.descriptions]),
-        callToAction: String(creative.call_to_action_type || linkData.call_to_action?.type || ''),
-      })
+      const summary = toAdSummary(ad, cfg.pageId)
+      if (summary) ads.push(summary)
     }
   }
 
   const uniqueAds = Array.from(new Map(ads.filter((ad) => ad.id).map((ad) => [ad.id, ad])).values())
   return { ads: uniqueAds, accountsChecked: accounts.length }
+}
+
+const AD_FIELDS = 'id,name,status,effective_status,campaign{name},creative{id,name,title,body,call_to_action_type,actor_id,object_story_id,effective_object_story_id,object_story_spec,asset_feed_spec}'
+
+/** Convierte un anuncio de Graph API; null si su creativo es de otra página. */
+export function toAdSummary(ad: any, pageIdValue?: string): MetaAdSummary | null {
+  const creative = ad?.creative || {}
+  const storySpec = creative.object_story_spec || {}
+  const pageId = String(pageIdValue || '')
+  const storyId = String(creative.effective_object_story_id || creative.object_story_id || '')
+  const belongsToPage = !pageId || String(creative.actor_id || '') === pageId
+    || String(storySpec.page_id || '') === pageId || storyId.startsWith(`${pageId}_`)
+  if (!belongsToPage || !ad?.id) return null
+
+  const linkData = storySpec.link_data || {}
+  const videoData = storySpec.video_data || {}
+  const photoData = storySpec.photo_data || {}
+  const dynamic = creative.asset_feed_spec || {}
+  const collect = (values: any[]) => Array.from(new Set(values.flatMap((value) => {
+    if (typeof value === 'string') return [value.trim()]
+    if (Array.isArray(value)) return value.map((item) => typeof item === 'string' ? item.trim() : String(item?.text || '').trim())
+    return []
+  }).filter(Boolean))).join('\n')
+
+  return {
+    id: String(ad.id),
+    name: String(ad?.name || creative.name || 'Anuncio sin nombre'),
+    status: String(ad?.effective_status || ad?.status || 'UNKNOWN'),
+    campaign: String(ad?.campaign?.name || ''),
+    title: collect([creative.title, linkData.name, videoData.title, photoData.title, dynamic.titles]),
+    body: collect([creative.body, linkData.message, videoData.message, photoData.caption, dynamic.bodies]),
+    description: collect([linkData.description, videoData.link_description, dynamic.descriptions]),
+    callToAction: String(creative.call_to_action_type || linkData.call_to_action?.type || ''),
+  }
+}
+
+// Anuncios que Meta no devolvió o que no son de la página: no se vuelven a
+// pedir durante un rato para no repetir la consulta en cada mensaje
+const AD_LOOKUP_TIMEOUT_MS = 4000
+const AD_LOOKUP_RETRY_MS = 60 * 60 * 1000
+const failedAdLookups = new Map<string, number>()
+
+/**
+ * Pide a Meta un anuncio que no está en el índice (creado después de la última
+ * sincronización) y lo agrega. Nunca lanza: si falla, devuelve undefined y el
+ * agente sigue con el título que manda Meta en el referral.
+ */
+export async function lookupAndStoreAd(cfg: TenantMetaConfig, adId: string): Promise<MetaAdSummary | undefined> {
+  const token = String(cfg.adsUserToken || cfg.userLongLivedToken || '').trim()
+  const key = `${cfg.tenantId}:${adId}`
+  if (!token || !adId || (failedAdLookups.get(key) || 0) > Date.now()) return undefined
+  const fail = (reason: string) => {
+    if (failedAdLookups.size > 5000) failedAdLookups.clear()
+    failedAdLookups.set(key, Date.now() + AD_LOOKUP_RETRY_MS)
+    console.warn(`[meta] no se pudo consultar el anuncio ${adId} (tenant ${cfg.tenantId}): ${reason}`)
+    return undefined
+  }
+  try {
+    const url = new URL(`${GRAPH_BASE}/${encodeURIComponent(adId)}`)
+    url.searchParams.set('fields', AD_FIELDS)
+    url.searchParams.set('access_token', token)
+    const response = await fetch(url, { signal: AbortSignal.timeout(AD_LOOKUP_TIMEOUT_MS) })
+    const payload = await response.json() as any
+    if (!response.ok || payload?.error) {
+      return fail(String(payload?.error?.message || `HTTP ${response.status}`).slice(0, 200))
+    }
+    const summary = toAdSummary(payload, cfg.pageId)
+    if (!summary) return fail('el anuncio no pertenece a la página conectada')
+    if (['DELETED', 'DISAPPROVED'].includes(summary.status)) return fail(`estado ${summary.status}`)
+    addSyncedAd(cfg.tenantId, summary)
+    return summary
+  } catch (e: any) {
+    return fail(e?.name === 'TimeoutError' ? 'Meta tardó demasiado' : String(e?.message || e))
+  }
 }
 
 /**
