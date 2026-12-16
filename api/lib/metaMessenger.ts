@@ -1179,11 +1179,11 @@ export async function fetchCurrentPageAds(cfg: TenantMetaConfig): Promise<{
   accountsUrl.searchParams.set('limit', '100')
   accountsUrl.searchParams.set('access_token', token)
   const accounts = await graphGet(accountsUrl)
-  // Anuncios nuevos, vigentes y pasados (todo menos DELETED): un cliente puede
-  // escribir desde un anuncio ya archivado y el agente debe reconocerlo
+  // Anuncios nuevos, vigentes y pasados (sin DELETED ni DISAPPROVED): un cliente
+  // puede escribir desde un anuncio ya archivado y el agente debe reconocerlo
   const syncedStatuses = [
     'ACTIVE', 'PAUSED', 'CAMPAIGN_PAUSED', 'ADSET_PAUSED', 'IN_PROCESS', 'WITH_ISSUES',
-    'PENDING_REVIEW', 'PREAPPROVED', 'PENDING_BILLING_INFO', 'DISAPPROVED', 'ARCHIVED',
+    'PENDING_REVIEW', 'PREAPPROVED', 'PENDING_BILLING_INFO', 'ARCHIVED',
   ]
   const effectiveStatuses = JSON.stringify(syncedStatuses)
   const ads: Array<{ id: string; name: string; status: string; campaign?: string; title?: string; body?: string; description?: string; callToAction?: string }> = []
