@@ -30,6 +30,9 @@ import { getWhatsAppStatus, notifyRegistration, sendWhatsAppTest, setWhatsAppRec
 import {
   adminSendMessage,
   buildOAuthLoginURL,
+  debugAccessToken,
+  hasAdsReadPermission,
+  MetaAdsPermissionError,
   ensureTenantFacebookConnection,
   exchangeCodeForUserToken,
   exchangeLongLivedUserToken,
@@ -676,6 +679,66 @@ app.post('/api/webhooks/facebook', (req: Request, res: Response, next: NextFunct
   void handleWebhookPost(req, res, next)
 })
 
+// Callback del login incremental de anuncios (ads_read). Guarda un token
+// aparte para no tocar el que renueva el token de la página, y avisa a la
+// ventana que lo abrió; no redirige al CRM dentro del popup.
+async function handleAdsOAuthCallback(res: Response, tenantId: string, code: string, oauthError: string) {
+  type AdsPayload = { source: 'smartbis_fb_ads_oauth'; ok: number; error?: string }
+  let payload: AdsPayload
+  if (oauthError) {
+    payload = { source: 'smartbis_fb_ads_oauth', ok: 0, error: oauthError }
+  } else if (!code) {
+    payload = { source: 'smartbis_fb_ads_oauth', ok: 0, error: 'no_code' }
+  } else {
+    const short = await exchangeCodeForUserToken(code)
+    const userTok = short?.access_token ? (await exchangeLongLivedUserToken(short.access_token)) || short : null
+    if (!userTok?.access_token) {
+      payload = { source: 'smartbis_fb_ads_oauth', ok: 0, error: 'token_exchange' }
+    } else {
+      const tokenInfo = await debugAccessToken(userTok.access_token)
+      if (tokenInfo?.scopes && !hasAdsReadPermission(tokenInfo)) {
+        payload = { source: 'smartbis_fb_ads_oauth', ok: 0, error: 'ads_read_declined' }
+      } else {
+        const secs = typeof userTok.expires_in === 'number' ? userTok.expires_in : 60 * 24 * 60 * 60
+        await saveTenantMetaConfig(tenantId, {
+          adsUserToken: userTok.access_token,
+          adsUserTokenExpiresAt: new Date(Date.now() + secs * 1000).toISOString(),
+        })
+        payload = { source: 'smartbis_fb_ads_oauth', ok: 1 }
+      }
+    }
+  }
+
+  const payloadSafe = JSON.stringify(payload)
+    .replace(/</g, '\\u003C')
+    .replace(/>/g, '\\u003E')
+  const title = payload.ok ? 'Anuncios autorizados' : 'Permiso no concedido'
+  const msg = payload.ok
+    ? 'Listo. Puedes cerrar esta ventana; Smartbis sincronizará tus anuncios.'
+    : 'Facebook no concedió el acceso a tus anuncios. Cierra esta ventana e inténtalo de nuevo.'
+  const html = `<!doctype html><html lang="es"><head><meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>${title} · Smartbis</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;min-height:100vh;background:#0b1220;color:#e2e8f0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial}
+.wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:28px}
+.card{max-width:520px;width:100%;border-radius:22px;border:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.02);padding:28px;text-align:center}
+h1{margin:0 0 10px;font-size:18px;color:#f8fafc}p{margin:0;color:#94a3b8;font-size:14px;line-height:1.5}
+</style></head><body>
+<div class="wrap"><div class="card"><h1>${title}</h1><p>${msg}</p></div></div>
+<script>
+(function(){
+  var PAYLOAD = ${payloadSafe};
+  try { if (window.opener && window.opener !== window) window.opener.postMessage(PAYLOAD, '*'); } catch (_e) {}
+  setTimeout(function(){ try { window.close(); } catch (_e) {} }, 400);
+})();
+</script></body></html>`
+  res.status(200).header({
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store, no-cache, must-revalidate, private, max-age=0',
+  }).send(html)
+}
+
 // Callback OAuth Login Facebook (después de aceptar permisos)
 //
 // IMPORTANTE TENANT ID: NO hardcodear tenantId a '0308261' xq el JWT del
@@ -691,15 +754,22 @@ app.get('/api/webhooks/facebook/oauth/callback', async (req: Request, res: Respo
     const stateB64 = String(req.query?.state || '')
     let tenantId: string | null = null
     let redirectFront = '/'
+    let purpose = 'messenger'
     try {
       const s = JSON.parse(Buffer.from(stateB64, 'base64url').toString('utf-8'))
       if (s?.t) tenantId = String(s.t)
       if (s?.r) redirectFront = String(s.r)
+      if (s?.p) purpose = String(s.p)
     } catch {}
     if (!tenantId) {
       // Si no viniera state o falla parse, el fallback solo debemos responder
       // un error JSON limpio (nunca guardar en tenant default wrong).
       throw new Error('OAuth state inválido: sin tenantId.')
+    }
+
+    if (purpose === 'ads') {
+      await handleAdsOAuthCallback(res, tenantId, code, error)
+      return
     }
 
     // IMPORTANTE: smartbis.ai (apex sin www) da 522 Cloudflare timeout.
@@ -883,6 +953,13 @@ app.post('/api/meta/pages/retry', requireAuth, csGuard(CS_ADMIN_ROLES), async (_
   } catch (error) { next(error) }
 })
 
+// Login incremental que pide solo ads_read. Se abre desde "Sincronizar con
+// Facebook" cuando /api/meta/ads/sync responde meta_ads_permission_required.
+app.get('/api/meta/ads/oauth/url', requireAuth, csGuard(CS_ADMIN_ROLES), async (_req: Request, res: Response) => {
+  const user = res.locals.user as DbAuthUser
+  res.status(200).json({ url: buildOAuthLoginURL(user.tenantId, '/', 'ads') })
+})
+
 app.post('/api/meta/ads/sync', requireAuth, csGuard(CS_ADMIN_ROLES), async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const user = res.locals.user as DbAuthUser
@@ -920,6 +997,10 @@ app.post('/api/meta/ads/sync', requireAuth, csGuard(CS_ADMIN_ROLES), async (_req
     const ingestion = await ingestDbTenantDocuments(user.tenantId)
     res.status(200).json({ success: true, ads: ads.length, accountsChecked, syncedAt, ingestion })
   } catch (error) {
+    if (error instanceof MetaAdsPermissionError) {
+      res.status(403).json({ error: error.message, code: error.code })
+      return
+    }
     next(error)
   }
 })

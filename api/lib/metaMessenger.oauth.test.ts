@@ -9,6 +9,14 @@ test('solicita solo permisos aprobados para conectar Messenger', () => {
   ])
 })
 
+test('el login de anuncios pide solo ads_read y marca su propósito en el state', () => {
+  const url = new URL(buildOAuthLoginURL('test-tenant', '/', 'ads'))
+  assert.deepEqual(url.searchParams.get('scope')?.split(','), ['ads_read'])
+  const state = JSON.parse(Buffer.from(url.searchParams.get('state') || '', 'base64url').toString('utf-8'))
+  assert.equal(state.t, 'test-tenant')
+  assert.equal(state.p, 'ads')
+})
+
 test('identifica la falta del permiso de páginas cuando Facebook devuelve una lista vacía', async () => {
   const originalFetch = globalThis.fetch
   globalThis.fetch = async (input) => {

@@ -129,6 +129,11 @@ async function requestJson<T>(path: string, options: RequestOptions = {}) {
         throw new ApiError(errorMessage, response.status, payload?.code)
       }
 
+      // Falta un permiso de Facebook, no la sesión de Smartbis
+      if (payload?.code === META_ADS_PERMISSION_REQUIRED) {
+        throw new ApiError(errorMessage, response.status, payload.code)
+      }
+
       if (
         response.status === 401 ||
         /jwt|token|sesion|session|expired|unauthorized|auth/i.test(errorMessage)
@@ -402,11 +407,86 @@ export async function retryMetaPageList() {
   })
 }
 
-export async function syncMetaAds() {
-  return requestJson<{ success: boolean; ads: number; accountsChecked: number; syncedAt: string; error?: string }>(
-    '/api/meta/ads/sync',
-    { method: 'POST', body: {} },
+export const META_ADS_PERMISSION_REQUIRED = 'meta_ads_permission_required'
+
+type MetaAdsSyncResult = { success: boolean; ads: number; accountsChecked: number; syncedAt: string; error?: string }
+
+export function isMetaAdsPermissionError(error: unknown): boolean {
+  return error instanceof ApiError && error.code === META_ADS_PERMISSION_REQUIRED
+}
+
+export async function getMetaAdsOAuthLoginUrl() {
+  return requestJson<{ url: string }>('/api/meta/ads/oauth/url')
+}
+
+/**
+ * Abre el login de Facebook que pide solo ads_read y espera a que termine.
+ * Debe llamarse desde un clic (o justo después) para que el navegador no bloquee el popup.
+ */
+export async function requestMetaAdsPermission(): Promise<void> {
+  // Abrir la ventana antes de cualquier await conserva el gesto del usuario
+  const popup = window.open(
+    'about:blank',
+    'smartbis_fb_ads_oauth_popup',
+    'width=880,height=760,resizable=yes,scrollbars=yes,status=no,menubar=no,toolbar=no',
   )
+  if (!popup) {
+    const blocked = new Error('Tu navegador bloqueó la ventana de Facebook. Pulsa “Conceder acceso a anuncios” o permite ventanas emergentes para Smartbis.')
+    blocked.name = 'PopupBlockedError'
+    throw blocked
+  }
+  try {
+    const { url } = await getMetaAdsOAuthLoginUrl()
+    popup.location.href = url
+  } catch (error) {
+    popup.close()
+    throw error
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    const finish = (error?: Error) => {
+      if (settled) return
+      settled = true
+      window.removeEventListener('message', onMessage)
+      clearInterval(closedTimer)
+      clearTimeout(giveUpTimer)
+      if (error) reject(error)
+      else resolve()
+    }
+    function onMessage(ev: MessageEvent) {
+      const data = ev?.data as { source?: string; ok?: number; error?: string } | null
+      if (!data || typeof data !== 'object' || data.source !== 'smartbis_fb_ads_oauth') return
+      if (data.ok) finish()
+      else finish(new Error(
+        data.error === 'access_denied' || data.error === 'ads_read_declined'
+          ? 'No se concedió el permiso para leer anuncios (ads_read).'
+          : `Facebook no completó la autorización de anuncios (${data.error || 'error'}).`,
+      ))
+    }
+    window.addEventListener('message', onMessage)
+    // Si la ventana se cierra sin avisar, se resuelve igual: el reintento de
+    // sincronización dirá si el permiso quedó concedido
+    const closedTimer = setInterval(() => {
+      if (popup.closed) setTimeout(() => finish(), 800)
+    }, 500)
+    const giveUpTimer = setTimeout(() => finish(new Error('La autorización de Facebook tardó demasiado. Vuelve a intentarlo.')), 10 * 60 * 1000)
+  })
+}
+
+export async function syncMetaAds() {
+  return requestJson<MetaAdsSyncResult>('/api/meta/ads/sync', { method: 'POST', body: {} })
+}
+
+/** Sincroniza anuncios; si falta ads_read, lo pide en un popup y reintenta una vez. */
+export async function syncMetaAdsRequestingPermission() {
+  try {
+    return await syncMetaAds()
+  } catch (error) {
+    if (!isMetaAdsPermissionError(error)) throw error
+    await requestMetaAdsPermission()
+    return syncMetaAds()
+  }
 }
 
 export async function linkMetaPage(page: MetaPageOption) {

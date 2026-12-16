@@ -49,6 +49,9 @@ import {
   metaAutoEvalGet,
   getWorkspace,
   syncMetaAds,
+  syncMetaAdsRequestingPermission,
+  requestMetaAdsPermission,
+  isMetaAdsPermissionError,
 } from '@/lib/api'
 import { findPaymentProofs } from '@/lib/paymentProof'
 import { useMetaCrmStore } from '@/store/useMetaCrmStore'
@@ -165,14 +168,39 @@ export default function CrmChatsView(props: CrmChatsViewProps) {
     }
   }
 
+  const [adsNeedsPermission, setAdsNeedsPermission] = useState(false)
+
+  function showAdsSyncError(error: any) {
+    setAdsNeedsPermission(isMetaAdsPermissionError(error) || error?.name === 'PopupBlockedError')
+    setAdsError(error?.message || 'No se pudieron sincronizar los anuncios.')
+  }
+
+  // ads_read solo se pide aquí, cuando el usuario sincroniza anuncios
   async function handleSyncAds() {
     setAdsSyncing(true)
     setAdsError('')
+    setAdsNeedsPermission(false)
     try {
+      await syncMetaAdsRequestingPermission()
+      await loadAdsDocument()
+    } catch (error: any) {
+      showAdsSyncError(error)
+    } finally {
+      setAdsSyncing(false)
+    }
+  }
+
+  // Respaldo si el navegador bloqueó el popup: se abre directo desde este clic
+  async function handleGrantAdsPermission() {
+    setAdsSyncing(true)
+    setAdsError('')
+    try {
+      await requestMetaAdsPermission()
+      setAdsNeedsPermission(false)
       await syncMetaAds()
       await loadAdsDocument()
     } catch (error: any) {
-      setAdsError(error?.message || 'No se pudieron sincronizar los anuncios.')
+      showAdsSyncError(error)
     } finally {
       setAdsSyncing(false)
     }
@@ -1038,7 +1066,19 @@ export default function CrmChatsView(props: CrmChatsViewProps) {
             </div>
 
             {adsError ? (
-              <div className="rounded-xl border border-rose-400/25 bg-rose-400/10 px-4 py-3 text-sm text-rose-200">{adsError}</div>
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-400/25 bg-rose-400/10 px-4 py-3 text-sm text-rose-200">
+                <span>{adsError}</span>
+                {adsNeedsPermission ? (
+                  <button
+                    type="button"
+                    disabled={adsSyncing}
+                    onClick={() => void handleGrantAdsPermission()}
+                    className="inline-flex items-center gap-2 rounded-xl bg-[#1877F2] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#166fe0] disabled:opacity-50"
+                  >
+                    Conceder acceso a anuncios
+                  </button>
+                ) : null}
+              </div>
             ) : null}
 
             {adsLoading ? (
@@ -1066,7 +1106,7 @@ export default function CrmChatsView(props: CrmChatsViewProps) {
               <div className="rounded-2xl border border-dashed border-[#25507c] bg-white/[0.02] px-6 py-12 text-center">
                 <Megaphone className="mx-auto h-8 w-8 text-slate-500" />
                 <h3 className="mt-3 text-sm font-bold text-white">Aún no hay anuncios sincronizados</h3>
-                <p className="mx-auto mt-1 max-w-xl text-xs leading-relaxed text-slate-400">Pulsa “Sincronizar con Facebook”. Si falta autorización, vuelve a iniciar sesión en Conectar Messenger y concede acceso de lectura a anuncios.</p>
+                <p className="mx-auto mt-1 max-w-xl text-xs leading-relaxed text-slate-400">Pulsa “Sincronizar con Facebook”. La primera vez, Facebook te pedirá permiso para leer tus anuncios.</p>
               </div>
             )}
           </div>
