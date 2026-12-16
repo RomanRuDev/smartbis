@@ -2198,7 +2198,7 @@ export function resolveConversationTopic(index: SearchIndex, message: string, hi
     if (matches.length) return classify(section ? matches.filter((card) => card.document.section === section) : matches)
     if (mentionsNewCatalogTopic(index, item.content)) return null
   }
-  const adKind = /\b(?:anuncio|referencia)\s+(curso|producto)\b/i.exec(referralContext)?.[1]
+  const adKind = /\b(?:anuncio|referencia)\s+(curso|producto)\b/i.exec(referralContext.split('\n')[0])?.[1]
   const adSection = adKind ? namedCatalogSection(adKind) : namedCatalogSection(adSearchText(referralContext))
   const advertised = classify(namedCatalogCards(index, adSearchText(referralContext), section || adSection))
   if (advertised) return advertised
@@ -2403,7 +2403,9 @@ export function buildCourseDetailsFallback(card: IndexedBlock, profileBlocks: In
 // instructions written for the model ("Usa su ID y titulo para buscar..."),
 // whose words would be taken for item names
 export function adSearchText(referralContext: string): string {
-  const context = String(referralContext || '')
+  // Only the first line carries the ad's fields; the lines after it are the
+  // synced ad copy, context for the model but too noisy to search with
+  const context = String(referralContext || '').split('\n')[0]
   const fields = Array.from(
     context.matchAll(/(?:^|·)\s*(?:anuncio|producto|referencia)\s+([^·]+)/gi),
     (match) => match[1].trim(),

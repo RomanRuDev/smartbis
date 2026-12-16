@@ -44,6 +44,7 @@ import {
   listUserPages,
   renewUserLongLivedToken,
   saveTenantMetaConfig,
+  saveSyncedAds,
   subscribePageToApp,
   refreshPageAccessToken,
   getMessagesByPSID,
@@ -995,6 +996,8 @@ app.post('/api/meta/ads/sync', requireAuth, csGuard(CS_ADMIN_ROLES), async (_req
       }
     }
     await upsertDbDocument(user.tenantId, { fileName: 'anuncios.md', content: lines.join('\n') })
+    // Índice por ID para dar al agente el contexto del anuncio del que llega cada cliente
+    saveSyncedAds(user.tenantId, ads, syncedAt)
     const ingestion = await ingestDbTenantDocuments(user.tenantId)
     res.status(200).json({ success: true, ads: ads.length, accountsChecked, syncedAt, ingestion })
   } catch (error) {
