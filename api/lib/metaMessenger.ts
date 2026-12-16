@@ -45,6 +45,10 @@ export interface TenantMetaConfig {
   pageTokenExpiresAt?: string
   userLongLivedToken?: string
   userLLExtendsAt?: string
+  // ads_read se pide aparte, solo al sincronizar anuncios. Se guarda separado
+  // para no reemplazar el token que renueva el de la página.
+  adsUserToken?: string
+  adsUserTokenExpiresAt?: string
   state: MetaBotState
   testMode: boolean
   autocuratorEnabled: boolean
@@ -943,9 +947,19 @@ export async function adminSendMessage(
 // =========================
 // OAuth Login URLs
 // =========================
-export function buildOAuthLoginURL(tenantId: string, redirectFrontendSuccess = '/settings?meta=1'): string {
-  const state = Buffer.from(JSON.stringify({ t: tenantId, n: crypto.randomBytes(6).toString('hex'), r: redirectFrontendSuccess })).toString('base64url')
-  const scope = 'pages_show_list,pages_messaging,pages_manage_metadata,public_profile'
+export type MetaOAuthPurpose = 'messenger' | 'ads'
+
+export function buildOAuthLoginURL(
+  tenantId: string,
+  redirectFrontendSuccess = '/settings?meta=1',
+  purpose: MetaOAuthPurpose = 'messenger',
+): string {
+  const state = Buffer.from(JSON.stringify({ t: tenantId, n: crypto.randomBytes(6).toString('hex'), r: redirectFrontendSuccess, p: purpose })).toString('base64url')
+  // ads_read aún no está aprobado por Meta: solo se pide cuando el usuario
+  // sincroniza anuncios (los administradores/testers de la app pueden concederlo)
+  const scope = purpose === 'ads'
+    ? 'ads_read'
+    : 'pages_show_list,pages_messaging,pages_manage_metadata,public_profile'
   return `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth`
     + `?client_id=${encodeURIComponent(APP_ID)}`
     + `&redirect_uri=${encodeURIComponent(OAUTH_REDIRECT)}`
@@ -1111,18 +1125,31 @@ export async function debugAccessToken(accessToken: string): Promise<DebugTokenI
   }
 }
 
+export const META_ADS_PERMISSION_REQUIRED = 'meta_ads_permission_required'
+
+/** Falta el permiso ads_read: el frontend debe abrir el login de anuncios. */
+export class MetaAdsPermissionError extends Error {
+  readonly code = META_ADS_PERMISSION_REQUIRED
+  constructor(message = 'Facebook necesita que permitas leer tus anuncios (ads_read) para sincronizarlos.') {
+    super(message)
+    this.name = 'MetaAdsPermissionError'
+  }
+}
+
+export function hasAdsReadPermission(tokenInfo: DebugTokenInfo | null): boolean {
+  const granted = new Set([...(tokenInfo?.scopes || []), ...(tokenInfo?.granterScopes || [])])
+  return granted.has('ads_read') || granted.has('ads_management')
+}
+
 export async function fetchCurrentPageAds(cfg: TenantMetaConfig): Promise<{
   ads: Array<{ id: string; name: string; status: string; campaign?: string; title?: string; body?: string; description?: string; callToAction?: string }>
   accountsChecked: number
 }> {
-  const token = String(cfg.userLongLivedToken || '').trim()
-  if (!token) throw new Error('Configuración inválida: vuelve a conectar Facebook para autorizar el acceso a cuentas publicitarias.')
+  const token = String(cfg.adsUserToken || cfg.userLongLivedToken || '').trim()
+  if (!token) throw new MetaAdsPermissionError()
   const tokenInfo = await debugAccessToken(token)
-  if (tokenInfo?.isValid === false) throw new Error('Configuración inválida: la autorización de Facebook venció. Vuelve a conectar la cuenta.')
-  const adReadPermissions = new Set([...(tokenInfo?.scopes || []), ...(tokenInfo?.granterScopes || [])])
-  if (tokenInfo?.scopes && !adReadPermissions.has('ads_read') && !adReadPermissions.has('ads_management')) {
-    throw new Error('Facebook no concedió ads_management (o ads_read). Vuelve a conectar Facebook y acepta el permiso de administración de anuncios.')
-  }
+  if (tokenInfo?.isValid === false) throw new MetaAdsPermissionError('El permiso de Facebook para leer anuncios venció. Vuelve a concederlo.')
+  if (tokenInfo?.scopes && !hasAdsReadPermission(tokenInfo)) throw new MetaAdsPermissionError()
 
   async function graphGet(url: URL) {
     let current: URL | null = url
@@ -1132,10 +1159,11 @@ export async function fetchCurrentPageAds(cfg: TenantMetaConfig): Promise<{
       const response = await fetch(current)
       const payload = await response.json() as any
       if (!response.ok || payload?.error) {
-        const code = payload?.error?.code
+        const code = Number(payload?.error?.code)
         const message = String(payload?.error?.error_user_msg || payload?.error?.message || `HTTP ${response.status}`)
-        if (code === 10 || code === 100 || /permission|ads_read|ads_management|advertising account/i.test(message)) {
-          throw new Error('Meta rechazó la consulta de anuncios. Confirma que autorizaste ads_management y que tu usuario tiene acceso a la cuenta publicitaria; después vuelve a conectar Facebook.')
+        if (code === 190) throw new MetaAdsPermissionError('El permiso de Facebook para leer anuncios venció. Vuelve a concederlo.')
+        if (code === 10 || (code >= 200 && code < 300) || /permission|ads_read|ads_management/i.test(message)) {
+          throw new MetaAdsPermissionError('Meta rechazó la consulta de anuncios. Concede ads_read con un usuario que tenga acceso a la cuenta publicitaria.')
         }
         throw new Error(`Meta no pudo consultar los anuncios: ${message.slice(0, 300)}`)
       }
