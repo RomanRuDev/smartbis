@@ -36,6 +36,9 @@ export type WorkspaceDocument = {
   content: string
   isActive: boolean
   updatedAt: string
+  // Catálogo detectado por su contenido en un documento con otro nombre
+  // (terrenos.md → "Terrenos"); lo asigna createSearchIndex
+  catalogName?: string
 }
 
 let cachedTenantId: string | null = null
