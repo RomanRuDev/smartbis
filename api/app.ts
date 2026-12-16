@@ -971,15 +971,16 @@ app.post('/api/meta/ads/sync', requireAuth, csGuard(CS_ADMIN_ROLES), async (_req
     const { ads, accountsChecked } = await fetchCurrentPageAds(cfg)
     const syncedAt = new Date().toISOString()
     const lines = [
-      '# Anuncios actuales de Facebook',
+      '# Anuncios de Facebook',
       '',
       `Página: ${cfg.pageName || cfg.pageId} (ID ${cfg.pageId})`,
       `Sincronizado: ${syncedAt}`,
       'Usa esta ficha para reconocer el anuncio del que viene una conversación mediante su ID o título. Los textos del anuncio describen la creatividad; no garantizan precio, disponibilidad ni condiciones vigentes.',
+      'Incluye anuncios activos y pasados. Si el estado no es ACTIVE (por ejemplo ARCHIVED, PAUSED o CAMPAIGN_PAUSED), el anuncio ya no se está mostrando: no asumas que su promoción sigue vigente.',
       '',
     ]
     if (!ads.length) {
-      lines.push('No se encontraron anuncios actuales asociados a esta página en las cuentas publicitarias autorizadas.')
+      lines.push('No se encontraron anuncios asociados a esta página en las cuentas publicitarias autorizadas.')
     } else {
       for (const ad of ads) {
         lines.push(`## ${ad.title || ad.name || `Anuncio ${ad.id}`}`)
