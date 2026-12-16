@@ -1179,15 +1179,20 @@ export async function fetchCurrentPageAds(cfg: TenantMetaConfig): Promise<{
   accountsUrl.searchParams.set('limit', '100')
   accountsUrl.searchParams.set('access_token', token)
   const accounts = await graphGet(accountsUrl)
-  const activeStatuses = ['ACTIVE', 'PAUSED', 'IN_PROCESS', 'WITH_ISSUES']
-  const effectiveStatuses = JSON.stringify(activeStatuses)
+  // Anuncios nuevos, vigentes y pasados (todo menos DELETED): un cliente puede
+  // escribir desde un anuncio ya archivado y el agente debe reconocerlo
+  const syncedStatuses = [
+    'ACTIVE', 'PAUSED', 'CAMPAIGN_PAUSED', 'ADSET_PAUSED', 'IN_PROCESS', 'WITH_ISSUES',
+    'PENDING_REVIEW', 'PREAPPROVED', 'PENDING_BILLING_INFO', 'DISAPPROVED', 'ARCHIVED',
+  ]
+  const effectiveStatuses = JSON.stringify(syncedStatuses)
   const ads: Array<{ id: string; name: string; status: string; campaign?: string; title?: string; body?: string; description?: string; callToAction?: string }> = []
 
   for (const account of accounts) {
     const accountId = String(account?.id || '')
     if (!accountId) continue
     const adsUrl = new URL(`${GRAPH_BASE}/${accountId}/ads`)
-    adsUrl.searchParams.set('fields', 'id,name,status,effective_status,campaign{name},creative{id,name,title,body,link_description,call_to_action_type,actor_id,object_story_id,effective_object_story_id,object_story_spec,asset_feed_spec}')
+    adsUrl.searchParams.set('fields', 'id,name,status,effective_status,campaign{name},creative{id,name,title,body,call_to_action_type,actor_id,object_story_id,effective_object_story_id,object_story_spec,asset_feed_spec}')
     adsUrl.searchParams.set('effective_status', effectiveStatuses)
     adsUrl.searchParams.set('limit', '100')
     adsUrl.searchParams.set('access_token', token)
@@ -1218,7 +1223,7 @@ export async function fetchCurrentPageAds(cfg: TenantMetaConfig): Promise<{
         campaign: String(ad?.campaign?.name || ''),
         title: collect([creative.title, linkData.name, videoData.title, photoData.title, dynamic.titles]),
         body: collect([creative.body, linkData.message, videoData.message, photoData.caption, dynamic.bodies]),
-        description: collect([creative.link_description, linkData.description, dynamic.descriptions]),
+        description: collect([linkData.description, videoData.link_description, dynamic.descriptions]),
         callToAction: String(creative.call_to_action_type || linkData.call_to_action?.type || ''),
       })
     }
