@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
   import { FilePlus2, Save, Trash2, Bot, Download, PackageCheck, Clock, RefreshCw, PlayCircle, AlertCircle, AlertTriangle, CheckCircle2, MessageSquarePlus, X } from 'lucide-react'
 import DashboardChatPanel from '@/components/DashboardChatPanel'
 import CrmFloatingNav from '@/components/CrmFloatingNav'
+import CrmAppointmentsView from '@/components/CrmAppointmentsView'
 import CrmChatsView from '@/components/CrmChatsView'
 import CrmSettingsView from '@/components/CrmSettingsView'
 import PromptPanel from '@/components/PromptPanel'
@@ -88,7 +89,7 @@ function initMetaStatus(): MetaStatusResponse {
   }
 }
 
-const CS_PAGES: (string | undefined)[] = ['chats', 'docs', 'settings']
+const CS_PAGES: (string | undefined)[] = ['chats', 'docs', 'settings', 'appointments']
 
 export default function Dashboard({
   user,
@@ -367,7 +368,10 @@ export default function Dashboard({
 
   // Al volver de la página de pago de Stripe ("?pago=..."), Mi perfil muestra el resultado
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).has('pago')) setCrmPage('myprofile')
+    // except the agenda's purchase (?pago=citas / citas_cancelado), which returns to Citas
+    const payment = new URLSearchParams(window.location.search).get('pago')
+    if (payment === 'citas' || payment === 'citas_cancelado') setCrmPage('appointments')
+    else if (payment !== null) setCrmPage('myprofile')
   }, [setCrmPage])
 
   useEffect(() => {
@@ -805,6 +809,24 @@ export default function Dashboard({
                 onSyncAds={syncMetaAds}
                 APP_ID={APP_ID}
                 graphVersion={GRAPH_VERSION}
+              />
+              )
+            ) : crmPage === 'appointments' ? (
+              isAdminPv ? (
+                renderRestricted('Citas · Acceso restringido', 'Esta zona es exclusiva de Admin CS y del propietario de la cuenta.')
+              ) : (
+              <CrmAppointmentsView
+                canEdit={!isCsAgent}
+                canBuy={user.posRole === 'owner'}
+                onViewPlans={() => {
+                  setCrmPage('myprofile')
+                  setPlansModalRequest((request) => request + 1)
+                }}
+                onOpenChat={(psid) => {
+                  setCrmPage('chats')
+                  void handleRefreshChats({ silent: true })
+                  void handleSelectChat(psid)
+                }}
               />
               )
             ) : crmPage === 'myprofile' ? (

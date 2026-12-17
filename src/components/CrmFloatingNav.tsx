@@ -17,6 +17,7 @@ import {
   Sparkles,
   Bot,
   Bell,
+  CalendarDays,
   X,
 } from 'lucide-react'
 import type { MetaStatusResponse } from '@/lib/api'
@@ -270,6 +271,15 @@ export default function CrmFloatingNav(props: Props) {
         isActive: () => active === 'settings',
         run: () => onChange('settings'),
         hide: !!isCashier || !!hideCsSections || !!restrictCsToDocsOnly,
+      },
+      {
+        key: 'appointments',
+        label: 'Citas',
+        description: 'Agenda y calendario',
+        Icon: CalendarDays,
+        isActive: () => active === 'appointments',
+        run: () => onChange('appointments'),
+        hide: !!isCashier || !!hideCsSections,
       },
       {
         key: 'operations',

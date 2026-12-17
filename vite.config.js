@@ -43,7 +43,9 @@ export default defineConfig({
       '.smartbis.ai',
     ],
     proxy: {
-      '/api': {
+      // Every /api request goes to the server, except the source files of api/lib
+      // that the app imports (the agenda's list of services), which Vite serves
+      '^/api/(?!lib/)': {
         target: process.env.SMARTBIS_API_TARGET || 'http://localhost:3001',
         changeOrigin: true,
         secure: false,

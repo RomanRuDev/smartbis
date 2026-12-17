@@ -8,10 +8,12 @@ type PlanCardProps = {
   // The landing page offers the free trial; the profile does not (it was already used)
   showTrial?: boolean
   busy?: boolean
+  // The plan cannot be bought now (the window says why)
+  disabled?: boolean
 }
 
 // The card of a plan, the same in the landing page and in the profile
-export default function PlanCard({ plan, buttonLabel, onSelect, showTrial = true, busy = false }: PlanCardProps) {
+export default function PlanCard({ plan, buttonLabel, onSelect, showTrial = true, busy = false, disabled = false }: PlanCardProps) {
   return (
     <div className="relative flex w-full max-w-[400px] flex-col overflow-hidden rounded-[28px] border border-[#1090D0]/40 bg-gradient-to-b from-[#173c60] to-[#12304f] p-7 shadow-2xl shadow-[#1090D0]/10 transition hover:-translate-y-1 hover:border-[#1090D0]/70 sm:p-8">
       <div className="pointer-events-none absolute -top-24 -right-24 h-[220px] w-[220px] rounded-full bg-[#1090D0]/20 blur-[80px]" />
@@ -55,8 +57,8 @@ export default function PlanCard({ plan, buttonLabel, onSelect, showTrial = true
         <button
           type="button"
           onClick={onSelect}
-          disabled={busy}
-          className="group mt-8 inline-flex w-full items-center justify-center gap-2 rounded-[16px] bg-[#1090D0] px-6 py-4 text-[15px] font-bold text-white shadow-xl shadow-[#1090D0]/25 transition hover:bg-[#0f80b8] disabled:cursor-wait disabled:opacity-70"
+          disabled={busy || disabled}
+          className={`group mt-8 inline-flex w-full items-center justify-center gap-2 rounded-[16px] bg-[#1090D0] px-6 py-4 text-[15px] font-bold text-white shadow-xl shadow-[#1090D0]/25 transition hover:bg-[#0f80b8] disabled:opacity-70 ${busy ? 'disabled:cursor-wait' : 'disabled:cursor-not-allowed disabled:opacity-50'}`}
         >
           {busy ? <Loader2 className="h-5 w-5 animate-spin" /> : null}
           {buttonLabel}

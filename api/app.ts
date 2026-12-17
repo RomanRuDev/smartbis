@@ -23,7 +23,8 @@ import {
   type DbAuthUser,
 } from './lib/dbWorkspace.js'
 import { generateDbAgentAnswer } from './lib/dbChat.js'
-import { createPlanCheckout, getTenantBillingStatus, handleStripeWebhook } from './lib/billing.js'
+import { createPlanCheckout, getAppointmentsAccess, getTenantBillingStatus, handleStripeWebhook } from './lib/billing.js'
+import { createManualAppointment, getAppointmentSettings, getDaySlots, listAppointments, saveAppointmentSettings, setAppointmentsEnabled } from './lib/appointments.js'
 import { isUsableCatalogDocumentName } from './lib/catalogDocument.js'
 import { AppError, assertRateLimit, clientIp, takeRateLimit } from './lib/accountSecurity.js'
 import { getWhatsAppStatus, notifyRegistration, sendWhatsAppTest, setWhatsAppRecipient, startWhatsApp } from './lib/whatsappNotifications.js'
@@ -1297,6 +1298,84 @@ app.post('/api/auth/logout', requireAuth, async (_req: Request, res: Response) =
 })
 
 // Paquete del negocio: lo ve cualquier usuario de la cuenta; solo el propietario paga
+// =========================
+// Agenda / Citas
+// =========================
+
+// Weekly rules; ready: false while the tables are missing in the database.
+// access: whether the agenda is paid (Agenda de citas) and can be on; without
+// it the agenda always reads as paused, whatever was saved
+app.get('/api/appointments/settings', requireAuth, csGuard(CS_AGENT_ROLES), async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = res.locals.user as DbAuthUser
+    const [{ ready, settings }, access] = await Promise.all([
+      getAppointmentSettings(user.tenantId),
+      getAppointmentsAccess(user.tenantId),
+    ])
+    res.status(200).json({ ready, settings: { ...settings, enabled: settings.enabled && access.active }, access })
+  } catch (error) {
+    next(error)
+  }
+})
+
+app.put('/api/appointments/settings', requireAuth, csGuard(CS_ADMIN_ROLES), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = res.locals.user as DbAuthUser
+    const access = await getAppointmentsAccess(user.tenantId)
+    const settings = await saveAppointmentSettings(user.tenantId, req.body, user.email || user.id, access.active)
+    res.status(200).json({ ready: true, settings, access })
+  } catch (error) {
+    next(error)
+  }
+})
+
+// Active / paused switch. Turning it on needs the paid agenda (citas_1000)
+app.put('/api/appointments/enabled', requireAuth, csGuard(CS_ADMIN_ROLES), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = res.locals.user as DbAuthUser
+    const enabled = req.body?.enabled === true
+    const access = await getAppointmentsAccess(user.tenantId)
+    if (enabled && !access.active) {
+      throw new AppError(402, 'Para activar la agenda necesitas el paquete Agenda de citas.', 'appointments_plan_required')
+    }
+    await setAppointmentsEnabled(user.tenantId, enabled, user.email || user.id)
+    res.status(200).json({ enabled, access })
+  } catch (error) {
+    next(error)
+  }
+})
+
+// Free time slots of one day (?date=YYYY-MM-DD), from the weekly rules and the bookings
+app.get('/api/appointments/slots', requireAuth, csGuard(CS_AGENT_ROLES), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = res.locals.user as DbAuthUser
+    res.status(200).json(await getDaySlots(user.tenantId, req.query.date))
+  } catch (error) {
+    next(error)
+  }
+})
+
+// An appointment registered by hand (not by the bot), only in a free slot
+app.post('/api/appointments', requireAuth, csGuard(CS_AGENT_ROLES), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = res.locals.user as DbAuthUser
+    const appointment = await createManualAppointment(user.tenantId, req.body, user.email || user.id)
+    res.status(201).json({ appointment })
+  } catch (error) {
+    next(error)
+  }
+})
+
+// Appointments between ?from= and ?to= (ISO dates), for the calendar
+app.get('/api/appointments', requireAuth, csGuard(CS_AGENT_ROLES), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = res.locals.user as DbAuthUser
+    res.status(200).json({ appointments: await listAppointments(user.tenantId, req.query.from, req.query.to) })
+  } catch (error) {
+    next(error)
+  }
+})
+
 app.get('/api/billing/status', requireAuth, async (_req: Request, res: Response, next: NextFunction) => {
   try {
     const user = res.locals.user as DbAuthUser

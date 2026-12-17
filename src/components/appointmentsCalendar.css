@@ -1,0 +1,247 @@
+/* FullCalendar in the Smartbis dark theme (Agenda / Citas) */
+.sb-calendar .fc {
+  --fc-border-color: #1a3a5a;
+  --fc-page-bg-color: #0f3151;
+  --fc-neutral-bg-color: #0b2641;
+  --fc-neutral-text-color: #94a3b8;
+  --fc-today-bg-color: rgba(16, 144, 208, 0.1);
+  --fc-now-indicator-color: #f43f5e;
+  --fc-non-business-color: rgba(4, 20, 36, 0.45);
+  --fc-highlight-color: rgba(16, 144, 208, 0.18);
+  --fc-list-event-hover-bg-color: #133558;
+  --fc-event-bg-color: #1090d0;
+  --fc-event-border-color: #1090d0;
+  --fc-event-text-color: #ffffff;
+  --fc-button-text-color: #e2e8f0;
+  --fc-button-bg-color: #133558;
+  --fc-button-border-color: #1e3e64;
+  --fc-button-hover-bg-color: #173c66;
+  --fc-button-hover-border-color: #2a5589;
+  --fc-button-active-bg-color: #1090d0;
+  --fc-button-active-border-color: #1090d0;
+  height: 100%;
+  font-size: 12px;
+  color: #e2e8f0;
+}
+
+.sb-calendar .fc .fc-toolbar.fc-header-toolbar {
+  margin-bottom: 14px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sb-calendar .fc .fc-toolbar-title {
+  font-size: 17px;
+  font-weight: 700;
+  color: #ffffff;
+  text-transform: capitalize;
+}
+
+.sb-calendar .fc .fc-button {
+  border-radius: 12px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: capitalize;
+  box-shadow: none !important;
+}
+
+.sb-calendar .fc .fc-button-group > .fc-button {
+  border-radius: 0;
+}
+
+.sb-calendar .fc .fc-button-group > .fc-button:first-child {
+  border-top-left-radius: 12px;
+  border-bottom-left-radius: 12px;
+}
+
+.sb-calendar .fc .fc-button-group > .fc-button:last-child {
+  border-top-right-radius: 12px;
+  border-bottom-right-radius: 12px;
+}
+
+.sb-calendar .fc .fc-button:disabled {
+  opacity: 0.45;
+}
+
+.sb-calendar .fc .fc-scrollgrid {
+  border-radius: 16px;
+  overflow: hidden;
+}
+
+.sb-calendar .fc .fc-col-header-cell {
+  background: #0b2641;
+  padding: 8px 0;
+}
+
+.sb-calendar .fc .fc-col-header-cell-cushion {
+  color: #cbd5e1;
+  font-weight: 600;
+  text-transform: capitalize;
+  text-decoration: none;
+}
+
+.sb-calendar .fc .fc-daygrid-day-number {
+  color: #cbd5e1;
+  font-weight: 600;
+  padding: 6px 8px;
+  text-decoration: none;
+}
+
+.sb-calendar .fc .fc-day-today .fc-daygrid-day-number {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  margin: 4px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #1090d0;
+  color: #ffffff;
+}
+
+/* Days before today (outside the range the calendar shows) */
+.sb-calendar .fc .fc-day-disabled {
+  background: rgba(4, 20, 36, 0.55);
+}
+
+.sb-calendar .fc .fc-daygrid-day.fc-day-other .fc-daygrid-day-top {
+  opacity: 0.45;
+}
+
+.sb-calendar .fc .fc-daygrid-day:not(.fc-day-disabled) {
+  cursor: pointer;
+}
+
+.sb-calendar .fc .fc-daygrid-day:not(.fc-day-disabled):hover {
+  background: rgba(16, 144, 208, 0.06);
+}
+
+.sb-calendar .fc .fc-timegrid-slot-label-cushion,
+.sb-calendar .fc .fc-timegrid-axis-cushion {
+  color: #94a3b8;
+  font-size: 11px;
+}
+
+.sb-calendar .fc .fc-timegrid-slot {
+  height: 2.4em;
+}
+
+.sb-calendar .fc .fc-daygrid-more-link {
+  color: #5bbfe5;
+  font-weight: 600;
+}
+
+.sb-calendar .fc .fc-popover {
+  background: #0d2a48;
+  border-color: #1a3a5a;
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 18px 40px -12px rgba(0, 0, 0, 0.6);
+}
+
+.sb-calendar .fc .fc-popover-header {
+  background: #0b2641;
+  color: #e2e8f0;
+  padding: 8px 10px;
+}
+
+.sb-calendar .fc .fc-list {
+  border-radius: 16px;
+  overflow: hidden;
+}
+
+.sb-calendar .fc .fc-list-day-cushion {
+  background: #0b2641;
+  color: #e2e8f0;
+}
+
+.sb-calendar .fc .fc-list-event td {
+  border-color: #1a3a5a;
+}
+
+.sb-calendar .fc .fc-list-empty {
+  background: #0f3151;
+  color: #94a3b8;
+}
+
+/* Appointment events */
+.sb-calendar .fc .fc-event.sb-appointment {
+  cursor: pointer;
+  border-radius: 8px;
+  border-width: 0 0 0 3px;
+  padding: 1px 0;
+  transition: filter 0.15s ease;
+}
+
+.sb-calendar .fc .fc-event.sb-appointment:hover {
+  filter: brightness(1.15);
+}
+
+.sb-calendar .fc .fc-daygrid-event.sb-appointment {
+  margin: 1px 4px;
+  white-space: nowrap;
+}
+
+.sb-calendar .fc .sb-appointment.sb-source-messenger {
+  background: rgba(16, 144, 208, 0.9);
+  border-color: #7dd3fc;
+}
+
+.sb-calendar .fc .sb-appointment.sb-source-ad {
+  background: rgba(124, 58, 237, 0.9);
+  border-color: #c4b5fd;
+}
+
+.sb-calendar .fc .sb-appointment.sb-source-whatsapp {
+  background: rgba(5, 150, 105, 0.9);
+  border-color: #6ee7b7;
+}
+
+.sb-calendar .fc .sb-appointment.sb-source-manual {
+  background: rgba(71, 85, 105, 0.95);
+  border-color: #cbd5e1;
+}
+
+.sb-calendar .fc .sb-appointment.sb-status-cancelled {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+
+.sb-calendar .fc .fc-list-event.sb-appointment {
+  background: transparent;
+}
+
+.sb-calendar .fc .fc-list-event.sb-appointment:hover td {
+  background: #133558;
+}
+
+/* "Agendar cita" next to the view buttons */
+.sb-calendar .fc .fc-addAppointment-button {
+  background: #1090d0;
+  border-color: #1090d0;
+  color: #ffffff;
+  font-weight: 700;
+  margin-right: 8px;
+}
+
+.sb-calendar .fc .fc-addAppointment-button::before {
+  content: '+';
+  margin-right: 6px;
+  font-weight: 800;
+}
+
+.sb-calendar .fc .fc-addAppointment-button:hover {
+  background: #0c79ae;
+  border-color: #0c79ae;
+}
+
+/* Hours of the week and day views open the new appointment window */
+.sb-calendar .fc .fc-timegrid-slot-lane {
+  cursor: pointer;
+}
+
+.sb-calendar .fc .fc-timegrid-event.sb-appointment {
+  border-width: 0 0 0 3px;
+}

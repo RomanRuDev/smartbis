@@ -191,6 +191,125 @@ export type BillingStatus =
       extraConversations: number
     }
 
+// =========================
+// Agenda / Citas
+// =========================
+
+export const APPOINTMENT_WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const
+export type AppointmentWeekday = (typeof APPOINTMENT_WEEKDAYS)[number]
+export type AppointmentTimeRange = { start: string; end: string }
+export type AppointmentWeeklyHours = Record<AppointmentWeekday, AppointmentTimeRange[]>
+
+export type AppointmentSettings = {
+  enabled: boolean
+  slotMinutes: number
+  capacity: number
+  timeZone: string
+  weeklyHours: AppointmentWeeklyHours
+  // Where the appointments take place (the bot gives it when asked)
+  address: string
+  // Services offered with an appointment, from APPOINTMENT_SERVICES
+  serviceTypes: string[]
+  // What the bot asks before booking
+  bookingRequirements: string
+  updatedAt: string | null
+}
+
+export type AppointmentSource = 'messenger' | 'ad' | 'whatsapp' | 'manual'
+export type AppointmentStatus = 'confirmed' | 'cancelled' | 'completed' | 'no_show'
+
+export type Appointment = {
+  id: string
+  startsAt: string
+  endsAt: string
+  status: AppointmentStatus
+  customerName: string
+  customerPhone: string | null
+  customerEmail: string | null
+  partySize: number
+  notes: string | null
+  details: Record<string, unknown>
+  source: AppointmentSource
+  chatPsid: string | null
+  adId: string | null
+  adTitle: string | null
+  // One of the services the business offers with an appointment
+  serviceType: string | null
+  createdAt: string
+}
+
+export type AppointmentSlot = {
+  // "HH:MM" in the business's time zone
+  start: string
+  end: string
+  startsAt: string
+  endsAt: string
+  // Places left in the slot
+  remaining: number
+}
+
+export type NewAppointment = {
+  date: string
+  start: string
+  serviceType: string
+  customerName: string
+  customerPhone: string
+  customerEmail: string
+  partySize: number
+  notes: string
+}
+
+// Whether the agenda is paid (Agenda de citas, citas_1000) and can be turned on
+export type AppointmentsAccess = {
+  active: boolean
+  // The business has a plan in force; without it the agenda cannot be bought
+  planActive: boolean
+  unlimited: boolean
+  // Smartbis super admins: always on, never asked to pay
+  superAdmin: boolean
+  // When the paid agenda ends
+  endsAt: string | null
+}
+
+export const APPOINTMENTS_PLAN_ID = 'citas_1000'
+
+// ready: false while the agenda tables are missing in the database
+export async function getAppointmentSettings() {
+  return requestJson<{ ready: boolean; settings: AppointmentSettings; access: AppointmentsAccess }>('/api/appointments/settings')
+}
+
+export async function saveAppointmentSettings(settings: Omit<AppointmentSettings, 'updatedAt'>) {
+  return requestJson<{ ready: boolean; settings: AppointmentSettings; access: AppointmentsAccess }>('/api/appointments/settings', {
+    method: 'PUT',
+    body: settings,
+  })
+}
+
+// Active / paused switch; turning it on needs the paid agenda
+export async function setAppointmentsEnabled(enabled: boolean) {
+  return requestJson<{ enabled: boolean; access: AppointmentsAccess }>('/api/appointments/enabled', {
+    method: 'PUT',
+    body: { enabled },
+  })
+}
+
+// Free slots of one day (YYYY-MM-DD), from the weekly rules and the bookings
+export async function getAppointmentSlots(date: string) {
+  return requestJson<{ date: string; timeZone: string; capacity: number; slots: AppointmentSlot[] }>(
+    `/api/appointments/slots?${new URLSearchParams({ date })}`,
+  )
+}
+
+// An appointment registered by hand, in one of the free slots
+export async function createAppointment(input: NewAppointment) {
+  return requestJson<{ appointment: Appointment }>('/api/appointments', { method: 'POST', body: input })
+}
+
+export async function listAppointments(from: Date, to: Date) {
+  const query = new URLSearchParams({ from: from.toISOString(), to: to.toISOString() })
+  return requestJson<{ appointments: Appointment[] }>(`/api/appointments?${query}`)
+}
+
 export async function getBillingStatus() {
   return requestJson<BillingStatus>('/api/billing/status')
 }

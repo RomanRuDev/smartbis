@@ -337,6 +337,17 @@ export function buildReferralContext(referral?: MetaReferral, syncedAd?: MetaAdS
   return details.length ? `${head}\n${details.join('\n')}` : head
 }
 
+// Title of a synced ad, for the appointment the bot books from it
+function syncedAdTitle(tenantId: string, adId?: string) {
+  if (!adId) return undefined
+  try {
+    const ad = getSyncedAd(tenantId, adId)
+    return ad?.title || ad?.name
+  } catch {
+    return undefined
+  }
+}
+
 async function referralContextText(cfg: TenantMetaConfig, referral?: MetaReferral): Promise<string> {
   let syncedAd: MetaAdSummary | undefined
   try { syncedAd = getSyncedAd(cfg.tenantId, referral?.ad_id) } catch {}
@@ -804,6 +815,13 @@ async function replyToPendingMessages(tenantId: string, psid: string, generation
       referralContext: await referralContextText(cfg, referral),
       psid,
       triggerMessageId: mid,
+      // A confirmed appointment goes to the calendar, except in test mode (nothing is sent either)
+      booking: {
+        create: !cfg.testMode,
+        psid,
+        adId: referral?.ad_id,
+        adTitle: referral?.ads_context_data?.ad_title || syncedAdTitle(cfg.tenantId, referral?.ad_id),
+      },
     }, { autocuratorEnabled: cfg.autocuratorEnabled })
     answer = typeof res === 'string' ? res : String(res?.answer || res?.text || '')
     preserveFullAnswer = res?.preserveFullAnswer === true

@@ -8,6 +8,19 @@ import {
 } from './posStore.js'
 import crypto from 'node:crypto'
 import { formatFreeCourseAnswer, hasFreeCoursePrice } from './coursePrice.js'
+import {
+  buildAgendaActiveBlock,
+  buildAgendaOffBlock,
+  buildAgendaOffReply,
+  claimsBooked,
+  completeBooking,
+  extractBookingRequest,
+  getBotAgenda,
+  isAppointmentConversation,
+  isPureBookingRequest,
+  type BookingContext,
+  type BotAgenda,
+} from './appointmentBot.js'
 
 type Role = 'user' | 'assistant'
 
@@ -26,6 +39,8 @@ type DbChatInput = {
   psid?: string
   triggerMessageId?: string
   botMessageId?: string
+  // Agenda: whether a confirmed appointment is saved, and where the customer came from
+  booking?: BookingContext
 }
 
 type GenAnswerOpts = { autocuratorEnabled?: boolean }
@@ -763,6 +778,16 @@ export function containsBankingDetails(answer: string): boolean {
   return hasLongNumber || /\b(?:titular|beneficiario)\s*(?::|es\b)/i.test(withoutUrls) ||
     /\bcuenta\s+(?:est[aá]\s+)?(?:a nombre de|es de)\b/i.test(withoutUrls) || /\b(?:iban|swift|bic|routing)\s*:/i.test(withoutUrls) ||
     /\b(?:clabe|cuenta bancaria|datos bancarios|n[uú]mero de (?:cuenta|tarjeta))\s*:/i.test(withoutUrls)
+}
+
+// The numbers the customer wrote (their phone while booking an appointment) are
+// not account numbers: they are left out before the banking check
+export function withoutCustomerNumbers(answer: string, customerTexts: string[]): string {
+  const digits = (value: string) => value.replace(/\D/g, '')
+  const numbers = new Set(customerTexts.flatMap((text) => Array.from(text.matchAll(/\+?\d[\d .()-]{5,}\d/g)).map((match) => digits(match[0])))
+    .filter((value) => value.length >= 7))
+  if (!numbers.size) return answer
+  return answer.replace(/\+?\d[\d .()-]{5,}\d/g, (match) => (numbers.has(digits(match)) ? '' : match))
 }
 
 const SALUBEL_TENANT_ID = '988d43bb-2d2c-4f07-a731-a0a02c9a3060'
@@ -2796,17 +2821,28 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
     })
   } catch (_e) { /* no-op */ }
 
+  // Agenda / Citas: only when the customer talks about booking. On, the bot books
+  // in the free slots; off (not paid, expired or paused), it sends to an advisor.
+  const appointmentTalk = isAppointmentConversation(input.message, input.history || [])
+  const agenda: BotAgenda = appointmentTalk ? await getBotAgenda(input.tenantId) : { active: false }
+  const agendaBlock = !appointmentTalk ? '' : agenda.active ? buildAgendaActiveBlock(agenda) : buildAgendaOffBlock(whatsapp)
+  const agendaOffReply = appointmentTalk && !agenda.active && whatsapp && !bankingQuestion && !salubelPaymentRequested &&
+    isPureBookingRequest(input.message)
+    ? buildAgendaOffReply(whatsapp)
+    : null
+
   const trimmedHistory = input.history.slice(-12)
   const paymentFlowGuard = buildPaymentFlowGuard(input.message, input.history || [])
   const beginnerRule = beginnerReply ? `\n\n[REGLA DE ACCESO A CURSOS]\n${beginnerReply} Esta regla se refiere a tomar el curso, no a la autorización para aplicar tratamientos. Responde también las demás preguntas del cliente usando los documentos.` : ''
-  const systemPrompt = buildSystemPrompt(input.prompt, contextBlock, input.referralContext || '', hasTreatments, timeZone) + paymentFlowGuard + beginnerRule
+  const promptContextBlock = agendaBlock ? `${contextBlock}\n\n${agendaBlock}` : contextBlock
+  const systemPrompt = buildSystemPrompt(input.prompt, promptContextBlock, input.referralContext || '', hasTreatments, timeZone) + paymentFlowGuard + beginnerRule
   const messages = [
     { role: 'system' as const, content: systemPrompt },
     ...trimmedHistory.map((m) => ({ role: (m.role === 'user' ? 'user' : 'assistant') as 'user' | 'assistant', content: String(m.content || '') })),
     { role: 'user' as const, content: input.message },
   ]
 
-  const enrollmentReply = salubelPayment || bankingQuestion || recordingFaqAnswer || beginnerOnly || productVariants.length || courseFollowUp || syllabus || syllabusClarification || unavailableModalitiesBlock || courseAvailabilityBlock
+  const enrollmentReply = agendaOffReply || salubelPayment || bankingQuestion || recordingFaqAnswer || beginnerOnly || productVariants.length || courseFollowUp || syllabus || syllabusClarification || unavailableModalitiesBlock || courseAvailabilityBlock
     ? null
     : buildEnrollmentModalityReply(input.message, input.history || []) ||
       buildEnrollmentInterestReply(input.message, input.history || [])
@@ -2830,7 +2866,9 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
         `El horario del curso ${askedSchedule.card.fields.name.replace(/[.\s]+$/, '')} es ${askedSchedule.schedule}`,
       ].filter(Boolean).join('\n\n')
     : null
-  const fixedReply = salubelPayment
+  const fixedReply = agendaOffReply
+    ? agendaOffReply
+    : salubelPayment
     ? salubelPayment
     : bankingQuestion
     ? [combinedPriceReply, recordingFaqAnswer, beginnerReply, bankingReply(bankingSource, input.tenantId, whatsapp, coursePayment)].filter(Boolean).join('\n\n')
@@ -2894,7 +2932,41 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
       .replace(/\n{3,}/g, '\n\n')
       .trim()
 
-  const replacedBankingDetails = !salubelPayment && !bankingQuestion && containsBankingDetails(answer)
+  // The [AGENDAR_CITA] line becomes an appointment here (or a request for what is
+  // missing, or other free hours); the customer never sees it. Before the banking
+  // check: the customer's phone in that line is not an account number
+  let bookingEval: { category: AutoEvalCategory; reason: string } | null = null
+  if (!fixedReply && !enrollmentReply) {
+    const booking = extractBookingRequest(answer)
+    answer = booking.cleaned
+    if (agenda.active && booking.request) {
+      try {
+        const outcome = await completeBooking(input.tenantId, booking.request, agenda, input.booking || { create: false, psid: input.psid })
+        answer = outcome.reply
+        bookingEval = {
+          category: 'correct',
+          reason: outcome.status === 'booked'
+            ? 'Cita agendada en la agenda del negocio con un horario libre verificado y los datos que dio el cliente.'
+            : outcome.status === 'missing'
+              ? 'Antes de agendar se piden los datos que faltan, según las instrucciones de la agenda.'
+              : 'El horario pedido ya no está libre; se ofrecen los horarios disponibles de la agenda.',
+        }
+      } catch (error) {
+        console.error('[agenda] no se pudo agendar la cita del bot', { tenantId: input.tenantId, error: error instanceof Error ? error.message : error })
+        answer = `Tuve un problema al registrar tu cita. Un asesor te la confirmará en breve${whatsapp ? ` (WhatsApp ${whatsapp})` : ''}.`
+        bookingEval = { category: 'correct', reason: 'Falló el registro de la cita; se avisa al cliente que un asesor la confirmará.' }
+      }
+    } else if (agenda.active && (booking.found || claimsBooked(answer))) {
+      // Said it is booked without a valid line: nothing was saved, so it asks to confirm
+      answer = 'Antes de dejar tu cita agendada, ¿me confirmas el servicio, el día y la hora, junto con tus datos?'
+      bookingEval = { category: 'correct', reason: 'El modelo dio la cita por agendada sin registrarla; se pide confirmar los datos antes de agendar.' }
+    }
+  }
+
+  const bankingCheckText = agenda.active
+    ? withoutCustomerNumbers(answer, [input.message, ...(input.history || []).filter((item) => item.role === 'user').map((item) => String(item.content || ''))])
+    : answer
+  const replacedBankingDetails = !salubelPayment && !bankingQuestion && containsBankingDetails(bankingCheckText)
   if (replacedBankingDetails) {
     answer = isPaymentOptionsRequest(input.message, input.history || [])
       ? bankingReply(bankingSource, input.tenantId, whatsapp, coursePayment)
@@ -2990,7 +3062,9 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
     }
   }
 
-  if (salubelPayment) {
+  if (bookingEval) {
+    markerEval = bookingEval
+  } else if (salubelPayment) {
     markerEval = { category: 'correct', reason: 'Opciones de pago según la ubicación y los datos configurados para Salubel.' }
   } else if (bankingQuestion || replacedBankingDetails) {
     markerEval = {
@@ -3018,7 +3092,7 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
     answer = [answer, scheduleSentence].filter(Boolean).join('\n\n')
   }
 
-  if (!markerEval && opts.autocuratorEnabled !== false) {
+  if (!markerEval && !agenda.active && opts.autocuratorEnabled !== false) {
     answer = applyUpcomingCourseDateCorrection(answer, retrievalQuery, matchedBlocks, new Date(), timeZone)
   }
 
@@ -3030,7 +3104,7 @@ export async function generateDbAgentAnswer(input: DbChatInput, opts: GenAnswerO
   const matchedBlocksTextBase = /^Catalogo resumido|BLOQUE: LISTA DE TRATAMIENTOS\]/.test(contextText)
     ? `${contextText}\n\n${askedScheduleBlock}\n\n${alternativeCourseBlock}\n\n${contextTopicBlock}`
     : `${matchedBlocksToText(matchedBlocksForJudge)}\n\n${askedDatesBlock}\n\n${unavailableModalitiesBlock}\n\n${courseAvailabilityBlock}\n\n${priorityCourseBlock}\n\n${askedScheduleBlock}\n\n${alternativeCourseBlock}\n\n${courseFollowUpBlock}\n\n${contextTopicBlock}\n\n---\n\n[Datos del negocio]\n${businessFacts}`.trim()
-  const matchedBlocksText = `${matchedBlocksTextBase}${beginnerRule}`
+  const matchedBlocksText = `${matchedBlocksTextBase}${beginnerRule}${agendaBlock ? `\n\n${agendaBlock}` : ''}`
   const paymentSourceIds = salubelPayment
     ? index.documents.filter((document) => document.isActive && (
         ([domesticBankingSource, foreignBankingSource].some((source) => document.id === source?.document.id && !!source && answer.includes(source.content))) ||
