@@ -188,3 +188,74 @@ test('the Facebook window asks only for the WhatsApp permissions, or uses the Em
     delete process.env.META_WHATSAPP_CONFIG_ID
   }
 })
+
+test('the Meta assistant (Embedded Signup) connects the chosen number; with the WhatsApp Business app it is not registered again', async () => {
+  const { completeWhatsAppEmbeddedSignup } = await import('./whatsappBusiness.js')
+  const tenantId = 'wa-test-signup'
+  writeConfig(tenantId, { phoneNumberId: undefined, accessToken: undefined, wabaId: undefined })
+  const originalFetch = globalThis.fetch
+  const calls: Array<{ url: URL; method: string }> = []
+  globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(String(input))
+    calls.push({ url, method: init?.method || 'GET' })
+    const p = url.pathname
+    if (p.endsWith('/oauth/access_token')) {
+      return Response.json(url.searchParams.get('code') ? { access_token: 'es-token' } : { access_token: 'es-token-long', expires_in: 5184000 })
+    }
+    if (p.endsWith('/me/businesses')) return Response.json({ data: [] })
+    if (p.endsWith('/WABA9/phone_numbers')) {
+      return Response.json({ data: [
+        { id: '2222222222', display_phone_number: '+52 662 222 2222', verified_name: 'Consultorio', platform_type: 'NOT_APPLICABLE' },
+        { id: '3333333333', display_phone_number: '+52 662 333 3333', verified_name: 'Otro', platform_type: 'CLOUD_API' },
+      ] })
+    }
+    if (p.endsWith('/WABA9')) return Response.json({ name: 'Consultorio' })
+    if (p.endsWith('/2222222222')) return Response.json({ display_phone_number: '+52 662 222 2222', verified_name: 'Consultorio', platform_type: 'NOT_APPLICABLE' })
+    return Response.json({ success: true })
+  }) as typeof fetch
+  try {
+    const result = await completeWhatsAppEmbeddedSignup(tenantId, { code: 'sdk-code', wabaId: 'WABA9', phoneNumberId: '2222222222', coexistence: true })
+    assert.equal(result.ok, true)
+    assert.equal(result.connected, true)
+    // A code from the Facebook SDK is exchanged without redirect_uri
+    const exchange = calls.find((call) => call.url.searchParams.get('code') === 'sdk-code')
+    assert.ok(exchange)
+    assert.equal(exchange.url.searchParams.has('redirect_uri'), false)
+    // The number the business chose in the assistant, not the first one
+    const status = getWhatsAppBusinessStatus(tenantId)
+    assert.equal(status.phoneNumberId, '2222222222')
+    assert.equal(status.coexistence, true)
+    assert.equal(status.subscribed, true)
+    // Still in the WhatsApp Business app (coexistence): never registered
+    assert.equal(calls.some((call) => call.url.pathname.endsWith('/register')), false)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('when the business answers from the WhatsApp Business app, the bot stops answering that customer for a while', async () => {
+  const tenantId = 'wa-test-echo'
+  writeConfig(tenantId, { coexistence: true })
+  await withFakeMeta(async (sent) => {
+    await handleWhatsAppWebhook({
+      object: 'whatsapp_business_account',
+      entry: [{
+        id: 'WABA1',
+        changes: [{
+          field: 'smb_message_echoes',
+          value: {
+            messaging_product: 'whatsapp',
+            metadata: { phone_number_id: `PN-${tenantId}` },
+            message_echoes: [{ from: '526620000000', to: '5216620000001', id: 'wamid.echo1', timestamp: '1', type: 'text', text: { body: 'Hola Ana, te atiendo yo.' } }],
+          },
+        }],
+      }],
+    })
+    await handleWhatsAppWebhook(webhook(tenantId, { id: 'wamid.after-echo' }))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(sent.some((call) => call.body?.type === 'text'), false)
+    const rows = getWhatsAppMessages(tenantId)
+    assert.equal(rows.find((m) => m.mid === 'wamid.echo1')?.direction, 'OUT_HUMAN')
+    assert.equal(rows.some((m) => m.mid === 'wamid.after-echo' && m.direction === 'IN'), true)
+  })
+})

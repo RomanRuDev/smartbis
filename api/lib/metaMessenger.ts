@@ -1094,11 +1094,13 @@ export function buildOAuthLoginURL(
     + `&auth_type=rerequest`
 }
 
-export async function exchangeCodeForUserToken(code: string): Promise<{ access_token: string; token_type?: string; expires_in?: number } | null> {
+// redirectUri null: code from the Facebook JavaScript SDK (Embedded Signup),
+// which is exchanged without redirect_uri
+export async function exchangeCodeForUserToken(code: string, redirectUri: string | null = OAUTH_REDIRECT): Promise<{ access_token: string; token_type?: string; expires_in?: number } | null> {
   try {
     const url = `https://graph.facebook.com/${GRAPH_VERSION}/oauth/access_token`
       + `?client_id=${encodeURIComponent(APP_ID)}`
-      + `&redirect_uri=${encodeURIComponent(OAUTH_REDIRECT)}`
+      + (redirectUri === null ? '' : `&redirect_uri=${encodeURIComponent(redirectUri)}`)
       + `&client_secret=${encodeURIComponent(APP_SECRET)}`
       + `&code=${encodeURIComponent(code)}`
     const r = await fetch(url)
