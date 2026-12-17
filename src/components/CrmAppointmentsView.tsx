@@ -41,6 +41,7 @@ import { cn } from '@/lib/utils'
 import { APPOINTMENTS_PACK } from '@/lib/plans'
 import PlanCard from '@/components/PlanCard'
 import {
+  ApiError,
   APPOINTMENT_WEEKDAYS,
   createAppointment,
   getAppointmentSettings,
@@ -221,6 +222,8 @@ export default function CrmAppointmentsView({ canEdit, canBuy, onViewPlans, onOp
   const [access, setAccess] = useState<AppointmentsAccess | null>(null)
   const [switching, setSwitching] = useState(false)
   const [switchError, setSwitchError] = useState('')
+  // Activating or pausing asks first; the change runs from that window
+  const [confirmSwitch, setConfirmSwitch] = useState<{ enable: boolean; error: string } | null>(null)
   const [showPackModal, setShowPackModal] = useState(false)
   const [checkoutBusy, setCheckoutBusy] = useState(false)
   const [checkoutError, setCheckoutError] = useState('')
@@ -298,7 +301,8 @@ export default function CrmAppointmentsView({ canEdit, canBuy, onViewPlans, onOp
 
   // Paused → active needs the paid agenda; without it, the purchase window opens
   // and the switch stays paused until Stripe confirms the payment
-  async function handleSwitch() {
+  // With the paid agenda (or to pause), a confirmation window opens first
+  function handleSwitch() {
     if (!draft || !canEdit || switching) return
     setSwitchError('')
     const enable = !draft.enabled
@@ -307,15 +311,30 @@ export default function CrmAppointmentsView({ canEdit, canBuy, onViewPlans, onOp
       setShowPackModal(true)
       return
     }
+    setConfirmSwitch({ enable, error: '' })
+  }
+
+  // Runs from the confirmation window, which closes by itself once it is done
+  async function applySwitch() {
+    if (!confirmSwitch || switching) return
+    const { enable } = confirmSwitch
     setSwitching(true)
+    setConfirmSwitch({ enable, error: '' })
     try {
       const response = await setAppointmentsEnabled(enable)
       setAccess(response.access)
       setSaved((current) => (current ? { ...current, enabled: response.enabled } : current))
       setDraft((current) => (current ? { ...current, enabled: response.enabled } : current))
+      setConfirmSwitch(null)
     } catch (error) {
-      setSwitchError(error instanceof Error ? error.message : 'No se pudo cambiar la agenda.')
-      // The paid days may have ended meanwhile
+      // The paid days may have ended meanwhile: then the purchase window
+      if (enable && error instanceof ApiError && error.code === 'appointments_plan_required') {
+        setConfirmSwitch(null)
+        setCheckoutError('')
+        setShowPackModal(true)
+      } else {
+        setConfirmSwitch({ enable, error: error instanceof Error ? error.message : 'No se pudo cambiar la agenda.' })
+      }
       void load({ silent: true })
     } finally {
       setSwitching(false)
@@ -606,7 +625,7 @@ export default function CrmAppointmentsView({ canEdit, canBuy, onViewPlans, onOp
                 role="switch"
                 aria-checked={draft.enabled}
                 disabled={!canEdit || switching}
-                onClick={() => void handleSwitch()}
+                onClick={handleSwitch}
                 className="flex shrink-0 items-center gap-2 rounded-[14px] border border-[#1e3e64]/70 bg-[#133558]/40 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:border-[#2a5589] disabled:cursor-not-allowed disabled:opacity-60"
                 title={access?.active ? 'Cuando esté activa, el bot podrá agendar citas en estos horarios' : 'Activar la agenda requiere el paquete Agenda de citas'}
               >
@@ -1108,6 +1127,17 @@ export default function CrmAppointmentsView({ canEdit, canBuy, onViewPlans, onOp
           unsavedRules={hasChanges}
           onClose={() => setNewBooking(null)}
           onBooked={handleBooked}
+        />
+      ) : null}
+
+      {confirmSwitch ? (
+        <AgendaSwitchModal
+          enable={confirmSwitch.enable}
+          busy={switching}
+          error={confirmSwitch.error}
+          unsavedChanges={hasChanges}
+          onConfirm={() => void applySwitch()}
+          onClose={() => setConfirmSwitch(null)}
         />
       ) : null}
 
@@ -1650,6 +1680,133 @@ function ServicePicker({
 }
 
 // Purchase window of the agenda (citas_1000). Closing it leaves the agenda paused.
+// Asks before activating or pausing the agenda; shows the progress on its own
+// button and closes when the change is saved
+function AgendaSwitchModal({
+  enable,
+  busy,
+  error,
+  unsavedChanges,
+  onConfirm,
+  onClose,
+}: {
+  enable: boolean
+  busy: boolean
+  error: string
+  unsavedChanges: boolean
+  onConfirm: () => void
+  onClose: () => void
+}) {
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [busy, onClose])
+
+  const points = enable
+    ? [
+        'Tu bot ofrecerá citas a tus clientes únicamente en los días y horarios configurados en esta página.',
+        'Pedirá los datos indicados en "Datos para agendar" y confirmará con el cliente antes de registrar la cita.',
+        'Cada cita confirmada aparecerá automáticamente en tu calendario.',
+      ]
+    : [
+        'Tu bot dejará de agendar citas por el momento.',
+        'Si un cliente solicita una cita, el bot le indicará que se comunique con un asesor y le compartirá tu contacto.',
+        'Las citas ya agendadas se conservan en tu calendario y puedes seguir registrando citas manualmente.',
+      ]
+
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-[#041424]/75 p-4 backdrop-blur-sm"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !busy) onClose()
+      }}
+    >
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="agenda-switch-title"
+        aria-describedby="agenda-switch-description"
+        className="w-full max-w-md overflow-hidden rounded-[22px] border border-[#1a3a5a] bg-[#0f3151] shadow-2xl shadow-black/50"
+      >
+        <div className="flex items-start gap-3 border-b border-[#1a3a5a] px-5 py-4">
+          <span
+            className={cn(
+              'flex h-10 w-10 shrink-0 items-center justify-center rounded-xl',
+              enable ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-400/15 text-amber-200',
+            )}
+          >
+            <CalendarClock className="h-5 w-5" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-slate-400">Agenda de citas</p>
+            <h3 id="agenda-switch-title" className="mt-1 text-[16px] font-bold text-slate-50">
+              {enable ? '¿Activar la agenda de tu bot?' : '¿Pausar la agenda de tu bot?'}
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            aria-label="Cerrar"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-slate-400 transition hover:bg-[#0b2641] hover:text-slate-100 disabled:opacity-50"
+          >
+            <X className="h-4.5 w-4.5" />
+          </button>
+        </div>
+
+        <div id="agenda-switch-description" className="space-y-3 px-5 py-5">
+          <ul className="space-y-2.5">
+            {points.map((point) => (
+              <li key={point} className="flex items-start gap-2.5 text-[12.5px] leading-relaxed text-slate-300">
+                <Check className={cn('mt-0.5 h-3.5 w-3.5 shrink-0', enable ? 'text-emerald-300' : 'text-amber-200')} />
+                {point}
+              </li>
+            ))}
+          </ul>
+          {enable && unsavedChanges ? (
+            <p className="rounded-[14px] border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-[11.5px] leading-relaxed text-amber-100">
+              Tienes cambios sin guardar en la disponibilidad. El bot usará los horarios guardados hasta que pulses "Guardar disponibilidad".
+            </p>
+          ) : null}
+          {!enable ? (
+            <p className="text-[11.5px] text-slate-400">Puedes volver a activarla cuando quieras mientras tu paquete esté vigente.</p>
+          ) : null}
+          {error ? (
+            <p role="alert" className="rounded-[14px] border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-200">{error}</p>
+          ) : null}
+        </div>
+
+        <div className="flex justify-end gap-2 border-t border-[#1a3a5a] px-5 py-4">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            className="rounded-[12px] border border-[#1a3a5a] px-4 py-2 text-[12.5px] font-semibold text-slate-300 transition hover:border-[#2a5589] hover:text-white disabled:opacity-50"
+          >
+            Cancelar
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={busy}
+            aria-busy={busy}
+            className={cn(
+              'flex min-w-[150px] items-center justify-center gap-2 rounded-[12px] px-4 py-2 text-[12.5px] font-bold text-white transition disabled:cursor-wait disabled:opacity-80',
+              enable ? 'bg-[#1090D0] hover:bg-[#0c79ae]' : 'bg-amber-600 hover:bg-amber-700',
+            )}
+          >
+            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+            {busy ? (enable ? 'Activando...' : 'Pausando...') : enable ? 'Activar agenda' : 'Pausar agenda'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function AppointmentsPackModal({
   access,
   canBuy,

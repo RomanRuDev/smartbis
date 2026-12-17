@@ -152,6 +152,11 @@ async function requestJson<T>(path: string, options: RequestOptions = {}) {
         throw new ApiError(errorMessage, response.status, payload.code)
       }
 
+      // Falta el paquete Agenda de citas: la pantalla abre la ventana de compra
+      if (payload?.code === 'appointments_plan_required') {
+        throw new ApiError(errorMessage, response.status, payload.code)
+      }
+
       if (
         response.status === 401 ||
         /jwt|token|sesion|session|expired|unauthorized|auth/i.test(errorMessage)
