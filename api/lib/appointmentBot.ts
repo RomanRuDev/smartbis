@@ -256,6 +256,8 @@ export type BookingContext = {
   psid?: string
   adId?: string
   adTitle?: string
+  // Where the chat is; Messenger when not given
+  channel?: 'messenger' | 'whatsapp'
 }
 
 export type BookingOutcome =
@@ -327,7 +329,7 @@ export async function completeBooking(
       partySize: request.partySize,
       notes: request.notes || null,
       details: request.extra,
-      source: context.adId ? 'ad' : 'messenger',
+      source: context.adId ? 'ad' : context.channel === 'whatsapp' ? 'whatsapp' : 'messenger',
       chatPsid: context.psid || null,
       adId: context.adId || null,
       adTitle: context.adTitle || null,

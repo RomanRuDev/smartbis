@@ -237,7 +237,7 @@ function normalizeReferral(value: any): MetaReferral | undefined {
   return referral
 }
 
-async function getStoredReferral(tenantId: string, psid: string): Promise<MetaReferral | undefined> {
+export async function getStoredReferral(tenantId: string, psid: string): Promise<MetaReferral | undefined> {
   const rows = readJSON<Record<string, MetaReferral>>(referralsPath(tenantId), {})
   const referral = rows[psid]
   if (!referral) return undefined
@@ -246,7 +246,7 @@ async function getStoredReferral(tenantId: string, psid: string): Promise<MetaRe
   return referral
 }
 
-async function storeReferral(tenantId: string, psid: string, rawReferral: any): Promise<MetaReferral | undefined> {
+export async function storeReferral(tenantId: string, psid: string, rawReferral: any): Promise<MetaReferral | undefined> {
   const referral = normalizeReferral(rawReferral)
   if (!referral) return undefined
   const rows = readJSON<Record<string, MetaReferral>>(referralsPath(tenantId), {})
@@ -338,7 +338,7 @@ export function buildReferralContext(referral?: MetaReferral, syncedAd?: MetaAdS
 }
 
 // Title of a synced ad, for the appointment the bot books from it
-function syncedAdTitle(tenantId: string, adId?: string) {
+export function syncedAdTitle(tenantId: string, adId?: string) {
   if (!adId) return undefined
   try {
     const ad = getSyncedAd(tenantId, adId)
@@ -348,7 +348,7 @@ function syncedAdTitle(tenantId: string, adId?: string) {
   }
 }
 
-async function referralContextText(cfg: TenantMetaConfig, referral?: MetaReferral): Promise<string> {
+export async function referralContextText(cfg: TenantMetaConfig, referral?: MetaReferral): Promise<string> {
   let syncedAd: MetaAdSummary | undefined
   try { syncedAd = getSyncedAd(cfg.tenantId, referral?.ad_id) } catch {}
   // Anuncio nuevo, aún no sincronizado: se pide a Meta una sola vez
@@ -483,6 +483,12 @@ function computeHubSignature256(appSecret: string, rawBody: Buffer): string {
   return 'sha256=' + crypto.createHmac('sha256', appSecret).update(rawBody).digest('hex')
 }
 
+// Set by whatsappBusiness.ts (avoids a circular import)
+let whatsAppWebhookHandler: ((body: any) => Promise<void>) | null = null
+export function setWhatsAppWebhookHandler(handler: (body: any) => Promise<void>) {
+  whatsAppWebhookHandler = handler
+}
+
 export async function handleWebhookPost(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
     const sig256 = String(req.headers['x-hub-signature-256'] || '')
@@ -514,6 +520,13 @@ export async function handleWebhookPost(req: Request, res: Response, next: NextF
 
     const body = req.body
     const obj = body?.object
+    // WhatsApp Business (Cloud API) uses this same webhook URL and signature
+    if (obj === 'whatsapp_business_account' && whatsAppWebhookHandler) {
+      res.status(200).json({ success: true })
+      const handler = whatsAppWebhookHandler
+      void handler(body).catch((e) => console.error('[whatsapp] webhook error', e?.message || e))
+      return
+    }
     if (obj !== 'page') { res.status(404).end(); return }
 
     res.status(200).json({ success: true })
@@ -1036,7 +1049,7 @@ export async function adminSendMessage(
 // =========================
 // OAuth Login URLs
 // =========================
-export type MetaOAuthPurpose = 'messenger' | 'ads'
+export type MetaOAuthPurpose = 'messenger' | 'ads' | 'whatsapp'
 
 export function buildOAuthLoginURL(
   tenantId: string,
@@ -1048,7 +1061,28 @@ export function buildOAuthLoginURL(
   // sincroniza anuncios (los administradores/testers de la app pueden concederlo)
   const scope = purpose === 'ads'
     ? 'ads_read'
-    : 'pages_show_list,pages_messaging,pages_manage_metadata,public_profile'
+    : purpose === 'whatsapp'
+      ? 'whatsapp_business_management,whatsapp_business_messaging'
+      : 'pages_show_list,pages_messaging,pages_manage_metadata,public_profile'
+  // WhatsApp with an Embedded Signup configuration (Facebook Login for Business):
+  // Meta's own window to choose or create the WhatsApp Business account and number
+  const whatsAppConfigId = purpose === 'whatsapp' ? String(process.env.META_WHATSAPP_CONFIG_ID || '').trim() : ''
+  if (whatsAppConfigId) {
+    const extras = {
+      setup: {},
+      sessionInfoVersion: '3',
+      // Keeps the number working in the WhatsApp Business app on the phone
+      ...(process.env.META_WHATSAPP_COEXISTENCE === '1' ? { featureType: 'whatsapp_business_app_onboarding' } : {}),
+    }
+    return `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth`
+      + `?client_id=${encodeURIComponent(APP_ID)}`
+      + `&redirect_uri=${encodeURIComponent(OAUTH_REDIRECT)}`
+      + `&state=${encodeURIComponent(state)}`
+      + `&response_type=code`
+      + `&config_id=${encodeURIComponent(whatsAppConfigId)}`
+      + `&override_default_response_type=true`
+      + `&extras=${encodeURIComponent(JSON.stringify(extras))}`
+  }
   return `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth`
     + `?client_id=${encodeURIComponent(APP_ID)}`
     + `&redirect_uri=${encodeURIComponent(OAUTH_REDIRECT)}`
