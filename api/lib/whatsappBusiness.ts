@@ -68,6 +68,10 @@ export interface TenantWhatsAppConfig {
   registerError?: string
   // Números que devolvió Facebook al autorizar, para elegir uno
   candidates?: WhatsAppNumberOption[]
+  // El número sigue en la app WhatsApp Business del celular (coexistencia)
+  coexistence?: boolean
+  // Última vez que el negocio contestó a mano desde la app, por cliente (wa_id)
+  humanRepliedAt?: Record<string, string>
   linkedAt?: string
   updatedAt: string
 }
@@ -86,6 +90,7 @@ export interface WhatsAppBusinessStatus {
   linkedAt?: string
   candidates: WhatsAppNumberOption[]
   embeddedSignup: boolean
+  coexistence: boolean
 }
 
 function safe(s: string) { return String(s || 'default').replace(/[^A-Za-z0-9_-]/g, '_') }
@@ -122,6 +127,16 @@ function saveWhatsAppConfig(tenantId: string, next: Partial<TenantWhatsAppConfig
   return updated
 }
 
+// ID de la configuración de Embedded Signup (Facebook Login for Business)
+export function embeddedSignupConfigId(): string {
+  return String(process.env.META_WHATSAPP_CONFIG_ID || '').trim()
+}
+
+export function getEmbeddedSignupSettings() {
+  const configId = embeddedSignupConfigId()
+  return { enabled: Boolean(configId && APP_ID), appId: APP_ID, configId, graphVersion: GRAPH_VERSION }
+}
+
 function isLinked(cfg: TenantWhatsAppConfig) {
   return Boolean(cfg.phoneNumberId && cfg.accessToken)
 }
@@ -142,7 +157,8 @@ export function getWhatsAppBusinessStatus(tenantId: string): WhatsAppBusinessSta
     linkedAt: cfg.linkedAt,
     // Sin el token no se muestran números para elegir
     candidates: cfg.accessToken && !cfg.phoneNumberId ? cfg.candidates || [] : [],
-    embeddedSignup: Boolean(String(process.env.META_WHATSAPP_CONFIG_ID || '').trim()),
+    embeddedSignup: Boolean(embeddedSignupConfigId()),
+    coexistence: Boolean(cfg.coexistence),
   }
 }
 
@@ -243,9 +259,10 @@ async function grantedWabaIds(token: string): Promise<string[]> {
   return [...ids]
 }
 
-export async function listWhatsAppNumbers(token: string): Promise<WhatsAppNumberOption[]> {
+export async function listWhatsAppNumbers(token: string, extraWabaIds: string[] = []): Promise<WhatsAppNumberOption[]> {
   const options: WhatsAppNumberOption[] = []
-  for (const wabaId of await grantedWabaIds(token)) {
+  const wabaIds = [...new Set([...extraWabaIds, ...(await grantedWabaIds(token))])]
+  for (const wabaId of wabaIds) {
     let wabaName: string | undefined
     try { wabaName = (await graph<{ name?: string }>(`${wabaId}?fields=name`, token)).name } catch { /* se ignora */ }
     try {
@@ -273,28 +290,59 @@ export async function listWhatsAppNumbers(token: string): Promise<WhatsAppNumber
 // =========================
 export type WhatsAppOAuthResult = { ok: boolean; error?: string; numbers?: number; connected?: boolean }
 
-// Tras la ventana de Facebook: guarda el token y los números autorizados; con un
-// solo número lo conecta directo
-export async function completeWhatsAppOAuth(tenantId: string, code: string): Promise<WhatsAppOAuthResult> {
-  const short = await exchangeCodeForUserToken(code)
-  if (!short?.access_token) return { ok: false, error: 'token_exchange' }
+// Guarda el token del negocio y los números autorizados
+async function saveAuthorization(
+  tenantId: string,
+  short: { access_token: string; expires_in?: number },
+  options: { coexistence: boolean; extraWabaIds?: string[] },
+): Promise<WhatsAppNumberOption[]> {
   // El registro insertado entrega un token del negocio que no vence; un login normal, uno de 60 días
   const tokenInfo = await debugAccessToken(short.access_token)
   const neverExpires = tokenInfo?.expires_at === 0
   const finalToken = neverExpires ? short : (await exchangeLongLivedUserToken(short.access_token)) || short
   const expiresIn = typeof finalToken.expires_in === 'number' ? finalToken.expires_in : neverExpires ? 0 : 60 * 24 * 60 * 60
-  const numbers = await listWhatsAppNumbers(finalToken.access_token)
+  const numbers = await listWhatsAppNumbers(finalToken.access_token, options.extraWabaIds)
   saveWhatsAppConfig(tenantId, {
     accessToken: finalToken.access_token,
     tokenExpiresAt: expiresIn ? new Date(Date.now() + expiresIn * 1000).toISOString() : undefined,
     candidates: numbers,
+    coexistence: options.coexistence,
   })
+  return numbers
+}
+
+// Con un solo número (o el que eligió en el asistente) lo conecta directo
+async function connectAfterAuthorization(tenantId: string, numbers: WhatsAppNumberOption[], chosenPhoneNumberId?: string): Promise<WhatsAppOAuthResult> {
   if (!numbers.length) return { ok: false, error: 'no_numbers', numbers: 0 }
-  if (numbers.length === 1) {
-    await connectWhatsAppNumber(tenantId, numbers[0].phoneNumberId)
-    return { ok: true, numbers: 1, connected: true }
+  const chosen = chosenPhoneNumberId ? numbers.find((n) => n.phoneNumberId === chosenPhoneNumberId) : undefined
+  if (chosen || numbers.length === 1) {
+    await connectWhatsAppNumber(tenantId, (chosen || numbers[0]).phoneNumberId)
+    return { ok: true, numbers: numbers.length, connected: true }
   }
   return { ok: true, numbers: numbers.length, connected: false }
+}
+
+// Tras la ventana de Facebook (login normal): guarda el token y los números autorizados
+export async function completeWhatsAppOAuth(tenantId: string, code: string): Promise<WhatsAppOAuthResult> {
+  const short = await exchangeCodeForUserToken(code)
+  if (!short?.access_token) return { ok: false, error: 'token_exchange' }
+  const numbers = await saveAuthorization(tenantId, short, { coexistence: process.env.META_WHATSAPP_COEXISTENCE === '1' })
+  return connectAfterAuthorization(tenantId, numbers)
+}
+
+// Tras el asistente de Embedded Signup (SDK de Facebook): el asistente ya creó o
+// eligió la cuenta y el número, y avisa cuáles fueron
+export async function completeWhatsAppEmbeddedSignup(
+  tenantId: string,
+  input: { code: string; wabaId?: string; phoneNumberId?: string; coexistence: boolean },
+): Promise<WhatsAppOAuthResult> {
+  const short = await exchangeCodeForUserToken(input.code, null)
+  if (!short?.access_token) return { ok: false, error: 'token_exchange' }
+  const numbers = await saveAuthorization(tenantId, short, {
+    coexistence: input.coexistence,
+    extraWabaIds: input.wabaId ? [input.wabaId] : [],
+  })
+  return connectAfterAuthorization(tenantId, numbers, input.phoneNumberId)
 }
 
 export async function connectWhatsAppNumber(tenantId: string, phoneNumberId: string): Promise<WhatsAppBusinessStatus> {
@@ -324,7 +372,7 @@ export async function connectWhatsAppNumber(tenantId: string, phoneNumberId: str
   let current: any = null
   try { current = await graph(`${phoneNumberId}?fields=display_phone_number,verified_name,quality_rating,platform_type`, cfg.accessToken) } catch { /* se ignora */ }
   const platform = String(current?.platform_type || option.platformType || '')
-  if (platform && platform !== 'CLOUD_API' && process.env.META_WHATSAPP_COEXISTENCE !== '1') {
+  if (platform && platform !== 'CLOUD_API' && !cfg.coexistence) {
     try {
       const pin = String(crypto.randomInt(100000, 1000000))
       await graph(`${phoneNumberId}/register`, cfg.accessToken, { method: 'POST', body: { messaging_product: 'whatsapp', pin } })
@@ -437,6 +485,16 @@ const processingIds = new Set<string>()
 export async function handleWhatsAppWebhook(body: any): Promise<void> {
   for (const entry of Array.isArray(body?.entry) ? body.entry : []) {
     for (const change of Array.isArray(entry?.changes) ? entry.changes : []) {
+      if (change?.field === 'smb_message_echoes') {
+        const echoValue = change.value || {}
+        const echoPhoneId = String(echoValue?.metadata?.phone_number_id || '')
+        const echoCfg = echoPhoneId ? findConfigByPhoneNumberId(echoPhoneId) : null
+        if (!echoCfg) continue
+        for (const echo of Array.isArray(echoValue.message_echoes) ? echoValue.message_echoes : []) {
+          processBusinessEcho(echoCfg, echo)
+        }
+        continue
+      }
       if (change?.field !== 'messages') continue
       const value = change.value || {}
       const phoneNumberId = String(value?.metadata?.phone_number_id || '')
@@ -472,6 +530,47 @@ function processStatus(cfg: TenantWhatsAppConfig, status: any) {
   writeJSON(messagesPath(cfg.tenantId), list)
 }
 
+// =========================
+// Coexistencia: el negocio contesta a mano desde la app WhatsApp Business
+// =========================
+const HUMAN_PAUSE_MS = (() => {
+  const minutes = Number.parseInt(process.env.META_WHATSAPP_HUMAN_PAUSE_MINUTES?.trim() || '', 10)
+  return (Number.isFinite(minutes) && minutes >= 0 ? minutes : 120) * 60_000
+})()
+
+// Meta avisa (smb_message_echoes) de cada mensaje que el negocio manda desde su
+// celular: se guarda en el historial y el bot deja de contestar a ese cliente un
+// rato, para no responder encima de una persona
+function processBusinessEcho(cfg: TenantWhatsAppConfig, echo: any) {
+  const waId = String(echo?.to || '')
+  const mid = String(echo?.id || '')
+  if (!waId || !mid) return
+  if (getWhatsAppMessages(cfg.tenantId).some((m) => m.mid === mid)) return
+  saveWhatsAppMessage(cfg.tenantId, {
+    id: crypto.randomUUID(),
+    tenantId: cfg.tenantId,
+    pageId: cfg.phoneNumberId || '',
+    psid: waId,
+    mid,
+    direction: 'OUT_HUMAN',
+    content: whatsAppMessageText(echo),
+    sentToUser: true,
+    createdAt: nowISO(),
+  })
+  const current = getWhatsAppConfig(cfg.tenantId)
+  saveWhatsAppConfig(cfg.tenantId, { humanRepliedAt: { ...(current.humanRepliedAt || {}), [waId]: nowISO() } })
+  // Lo que el bot iba a contestar a ese cliente se cancela
+  const pending = pendingReplies.get(`${cfg.tenantId}:${waId}`)
+  if (pending?.timer) clearTimeout(pending.timer)
+  pendingReplies.delete(`${cfg.tenantId}:${waId}`)
+}
+
+export function isHumanHandling(cfg: TenantWhatsAppConfig, waId: string, now = Date.now()): boolean {
+  const at = cfg.humanRepliedAt?.[waId]
+  if (!at || !HUMAN_PAUSE_MS) return false
+  return now - new Date(at).getTime() < HUMAN_PAUSE_MS
+}
+
 // Los referrals de WhatsApp se guardan aparte de los PSID de Messenger
 function referralKey(waId: string) { return `wa:${waId}` }
 
@@ -505,6 +604,7 @@ async function processIncomingMessage(cfg: TenantWhatsAppConfig, message: any, p
       createdAt: nowISO(),
     })
     if (cfg.state !== 'START') return
+    if (isHumanHandling(cfg, waId)) return
     scheduleReply(cfg.tenantId, waId, mid, referral)
   } finally {
     processingIds.delete(key)
@@ -546,7 +646,7 @@ async function replyToPendingMessages(tenantId: string, waId: string, generation
   const pending = pendingReplies.get(key)
   if (!pending || isStale(tenantId, waId, generation)) return
   const cfg = getWhatsAppConfig(tenantId)
-  if (cfg.state !== 'START' || !isLinked(cfg)) {
+  if (cfg.state !== 'START' || !isLinked(cfg) || isHumanHandling(cfg, waId)) {
     pendingReplies.delete(key)
     return
   }

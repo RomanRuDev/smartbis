@@ -30,6 +30,8 @@ import { AppError, assertRateLimit, clientIp, takeRateLimit } from './lib/accoun
 import { getWhatsAppStatus, notifyRegistration, sendWhatsAppTest, setWhatsAppRecipient, startWhatsApp } from './lib/whatsappNotifications.js'
 import {
   completeWhatsAppOAuth,
+  completeWhatsAppEmbeddedSignup,
+  getEmbeddedSignupSettings,
   connectWhatsAppNumber,
   disconnectWhatsApp,
   getWhatsAppBusinessStatus,
@@ -1030,6 +1032,38 @@ app.get('/api/whatsapp-business/status', requireAuth, csGuard(CS_ADMIN_ROLES), (
 app.get('/api/whatsapp-business/oauth/url', requireAuth, csGuard(CS_ADMIN_ROLES), (_req: Request, res: Response) => {
   const user = res.locals.user as DbAuthUser
   res.status(200).json({ url: buildOAuthLoginURL(user.tenantId, '/', 'whatsapp') })
+})
+
+// Embedded Signup con el SDK de Facebook: datos públicos para abrir el asistente
+app.get('/api/whatsapp-business/embedded-signup', requireAuth, csGuard(CS_ADMIN_ROLES), (_req: Request, res: Response) => {
+  res.status(200).json(getEmbeddedSignupSettings())
+})
+
+// Al terminar el asistente: canjea el código y conecta el número que eligió el negocio
+app.post('/api/whatsapp-business/embedded-signup', requireAuth, csGuard(CS_ADMIN_ROLES), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = res.locals.user as DbAuthUser
+    if (!getEmbeddedSignupSettings().enabled) throw new AppError(409, 'El registro de WhatsApp con el asistente de Meta no está configurado.')
+    const code = String(req.body?.code || '').trim()
+    const wabaId = String(req.body?.wabaId || '').trim()
+    const phoneNumberId = String(req.body?.phoneNumberId || '').trim()
+    if (!code || code.length > 2000) throw new AppError(400, 'Facebook no completó la autorización. Vuelve a intentarlo.')
+    if (wabaId && !/^\d{5,30}$/.test(wabaId)) throw new AppError(400, 'Cuenta de WhatsApp Business inválida.')
+    if (phoneNumberId && !/^\d{5,30}$/.test(phoneNumberId)) throw new AppError(400, 'Número de WhatsApp inválido.')
+    let result
+    try {
+      result = await completeWhatsAppEmbeddedSignup(user.tenantId, {
+        code,
+        wabaId: wabaId || undefined,
+        phoneNumberId: phoneNumberId || undefined,
+        coexistence: req.body?.coexistence === true,
+      })
+    } catch (e) {
+      console.error('[whatsapp] embedded signup error', (e as Error)?.message || e)
+      result = { ok: false, error: 'connect_failed' }
+    }
+    res.status(200).json({ ...result, status: getWhatsAppBusinessStatus(user.tenantId) })
+  } catch (e) { next(e) }
 })
 
 app.post('/api/whatsapp-business/connect', requireAuth, csGuard(CS_ADMIN_ROLES), async (req: Request, res: Response, next: NextFunction) => {

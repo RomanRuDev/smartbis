@@ -642,6 +642,7 @@ export type WhatsAppBusinessStatus = {
   linkedAt?: string
   candidates: WhatsAppNumberOption[]
   embeddedSignup: boolean
+  coexistence: boolean
 }
 
 export async function getWhatsAppBusinessStatus() {
@@ -690,6 +691,125 @@ export async function authorizeWhatsAppBusiness(): Promise<{ ok: boolean; error?
     }, 500)
     const giveUpTimer = setTimeout(() => finish(new Error('La autorización de Facebook tardó demasiado. Vuelve a intentarlo.')), 10 * 60 * 1000)
   })
+}
+
+// ---- Embedded Signup (asistente de Meta con el SDK de JavaScript de Facebook) ----
+export type WhatsAppEmbeddedSignupSettings = { enabled: boolean; appId: string; configId: string; graphVersion: string }
+
+/** 'app': el número que el negocio ya usa en la app WhatsApp Business (coexistencia). 'new': número nuevo o ya registrado en Meta. */
+export type WhatsAppSignupMode = 'app' | 'new'
+
+export type WhatsAppEmbeddedSignupOutcome = {
+  code?: string
+  wabaId?: string
+  phoneNumberId?: string
+  event?: string
+  currentStep?: string
+  errorMessage?: string
+}
+
+type FacebookSdk = {
+  init: (options: Record<string, unknown>) => void
+  login: (callback: (response: { authResponse?: { code?: string } | null; status?: string }) => void, options: Record<string, unknown>) => void
+}
+
+declare global {
+  interface Window {
+    FB?: FacebookSdk
+    fbAsyncInit?: () => void
+  }
+}
+
+export async function getWhatsAppEmbeddedSignupSettings() {
+  return requestJson<WhatsAppEmbeddedSignupSettings>('/api/whatsapp-business/embedded-signup')
+}
+
+let facebookSdkPromise: Promise<FacebookSdk> | null = null
+
+/** Carga el SDK de Facebook una sola vez. Conviene cargarlo antes del clic: FB.login debe abrirse en el mismo clic para que el navegador no bloquee la ventana. */
+export function loadFacebookSdk(settings: WhatsAppEmbeddedSignupSettings): Promise<FacebookSdk> {
+  if (facebookSdkPromise) return facebookSdkPromise
+  facebookSdkPromise = new Promise<FacebookSdk>((resolve, reject) => {
+    const init = () => {
+      if (!window.FB) return reject(new Error('No se pudo cargar el inicio de sesión de Facebook.'))
+      window.FB.init({ appId: settings.appId, autoLogAppEvents: true, xfbml: false, version: settings.graphVersion })
+      resolve(window.FB)
+    }
+    if (window.FB) return init()
+    window.fbAsyncInit = init
+    const script = document.createElement('script')
+    script.src = 'https://connect.facebook.net/es_LA/sdk.js'
+    script.async = true
+    script.defer = true
+    script.crossOrigin = 'anonymous'
+    script.onerror = () => reject(new Error('No se pudo cargar el inicio de sesión de Facebook. Revisa tu conexión o desactiva el bloqueador de anuncios.'))
+    document.body.appendChild(script)
+  })
+  facebookSdkPromise.catch(() => { facebookSdkPromise = null })
+  return facebookSdkPromise
+}
+
+/** Abre el asistente de WhatsApp de Meta. Llamarlo directo en el clic, con el SDK ya cargado. */
+export function startWhatsAppEmbeddedSignup(
+  sdk: FacebookSdk,
+  settings: WhatsAppEmbeddedSignupSettings,
+  mode: WhatsAppSignupMode,
+): Promise<WhatsAppEmbeddedSignupOutcome> {
+  return new Promise((resolve) => {
+    const outcome: WhatsAppEmbeddedSignupOutcome = {}
+    let loginDone = false
+    let finished = false
+    const finish = () => {
+      if (finished) return
+      finished = true
+      window.removeEventListener('message', onMessage)
+      resolve(outcome)
+    }
+    // El asistente avisa qué cuenta y número se eligieron, o en qué paso se canceló
+    function onMessage(ev: MessageEvent) {
+      let host = ''
+      try { host = new URL(ev.origin).hostname } catch { return }
+      if (host !== 'facebook.com' && !host.endsWith('.facebook.com')) return
+      type SignupMessage = { type?: string; event?: string; data?: Record<string, unknown> }
+      let data: SignupMessage | null = null
+      if (typeof ev.data === 'string') {
+        try { data = JSON.parse(ev.data) as SignupMessage } catch { return }
+      } else if (ev.data && typeof ev.data === 'object') {
+        data = ev.data as SignupMessage
+      }
+      if (!data || data.type !== 'WA_EMBEDDED_SIGNUP') return
+      outcome.event = String(data.event || '')
+      const info = data.data || {}
+      if (info.waba_id) outcome.wabaId = String(info.waba_id)
+      if (info.phone_number_id) outcome.phoneNumberId = String(info.phone_number_id)
+      if (info.current_step) outcome.currentStep = String(info.current_step)
+      if (info.error_message) outcome.errorMessage = String(info.error_message)
+      if (loginDone) finish()
+    }
+    window.addEventListener('message', onMessage)
+    sdk.login((response) => {
+      outcome.code = response?.authResponse?.code || undefined
+      loginDone = true
+      // El aviso del asistente puede llegar justo después de cerrar la ventana
+      if (outcome.event) finish()
+      else setTimeout(finish, 1500)
+    }, {
+      config_id: settings.configId,
+      response_type: 'code',
+      override_default_response_type: true,
+      extras: {
+        setup: {},
+        featureType: mode === 'app' ? 'whatsapp_business_app_onboarding' : '',
+        sessionInfoVersion: '3',
+      },
+    })
+  })
+}
+
+export type WhatsAppEmbeddedSignupResult = { ok: boolean; error?: string; numbers?: number; connected?: boolean; status: WhatsAppBusinessStatus }
+
+export async function completeWhatsAppEmbeddedSignup(input: { code: string; wabaId?: string; phoneNumberId?: string; coexistence: boolean }) {
+  return requestJson<WhatsAppEmbeddedSignupResult>('/api/whatsapp-business/embedded-signup', { method: 'POST', body: input })
 }
 
 export async function connectWhatsAppBusinessNumber(phoneNumberId: string) {
