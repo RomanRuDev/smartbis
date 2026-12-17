@@ -78,3 +78,20 @@ export const EXTRA_CONVERSATION_PACKS: PricingPlan[] = [
     ],
   },
 ]
+
+// Agenda de citas: se paga cada mes aparte del paquete y no incluye
+// conversaciones. Igual que arriba, el precio sale de la fila de plans (kind 'addon')
+export const APPOINTMENTS_PACK: PricingPlan = {
+  planId: 'citas_1000',
+  name: 'Agenda de citas',
+  tagline: 'Tu bot agenda citas a tus clientes en los horarios que tú elijas.',
+  price: '$200.00',
+  currency: 'MXN',
+  period: '30 días',
+  trial: '',
+  features: [
+    'Activa o pausa la agenda cuando quieras durante 30 días',
+    'Calendario con las citas de tus clientes y sus datos',
+    'Se suma a tu paquete actual; no incluye conversaciones',
+  ],
+}

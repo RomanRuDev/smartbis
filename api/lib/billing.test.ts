@@ -11,7 +11,7 @@ process.env.STRIPE_WEBHOOK_SECRET = 'whsec_for_tests'
 process.env.SMTP_HOST = ''
 
 const { default: Stripe } = await import('stripe')
-const { activatePaidPlan, checkBotAllowance, createPlanCheckout, getTenantBillingStatus, getTrialPlan, handleStripeWebhook, startTenantTrial } =
+const { activateAddon, activatePaidPlan, checkBotAllowance, createPlanCheckout, getAppointmentsAccess, getTenantBillingStatus, getTrialPlan, handleStripeWebhook, startTenantTrial } =
   await import('./billing.js')
 
 type Call = { method: string; table: string; query: URLSearchParams; body: Record<string, unknown> | undefined }
@@ -593,5 +593,158 @@ test('a paid extra pack adds its conversations once and never touches the plan',
   } finally {
     supabase.restore()
     console.log = log
+  }
+})
+
+// ===== Agenda de citas (citas_1000, kind 'addon') =====
+
+const appointmentsPack = { id: 'citas_1000', name: 'Agenda de citas', kind: 'addon', price_cents: 20000, currency: 'mxn', conversations: 0, duration_days: 30, is_active: true }
+
+test('the agenda is sold only with an active plan, and comes back to the Citas page', async () => {
+  const future = '2099-01-01T00:00:00.000Z'
+  for (const [label, status, expected] of [
+    ['activo', billingStatus({ current_period_end: future }), null],
+    ['vencido', billingStatus({ has_access: false, current_period_end: future }), /paquete activo/],
+  ] as const) {
+    const supabase = fakeSupabase((call) => {
+      if (call.table === 'tenant_billing_status') return { body: [status] }
+      if (call.table === 'plans') return { body: [call.query.get('id') === 'eq.citas_1000' ? appointmentsPack : { ...trialPlan, name: 'Prueba gratis' }] }
+      return undefined
+    })
+    type SessionParams = StripeTypes.Checkout.SessionCreateParams
+    const sessions = Object.getPrototypeOf(new Stripe('sk_test_for_tests').checkout.sessions) as { create: (params: SessionParams) => Promise<unknown> }
+    const originalCreate = sessions.create
+    const stripeCalls: SessionParams[] = []
+    sessions.create = async (params: SessionParams) => {
+      stripeCalls.push(params)
+      return { id: 'cs_test_citas', url: 'https://checkout.stripe.com/c/pay/cs_test_citas' }
+    }
+    try {
+      const checkout = createPlanCheckout({ tenantId: 'tenant-1', userId: 'user-1', email: 'ana@empresa.com', planId: 'citas_1000' })
+      if (expected) {
+        await assert.rejects(checkout, expected, label)
+        assert.equal(stripeCalls.length, 0)
+      } else {
+        assert.deepEqual(await checkout, { url: 'https://checkout.stripe.com/c/pay/cs_test_citas' })
+        const params = stripeCalls[0]
+        assert.equal(params.line_items?.[0]?.price_data?.unit_amount, 20000)
+        assert.deepEqual(params.metadata, { tenant_id: 'tenant-1', plan_id: 'citas_1000', plan_kind: 'addon', user_id: 'user-1' })
+        assert.match(String(params.success_url), /\?pago=citas$/)
+        assert.match(String(params.cancel_url), /\?pago=citas_cancelado$/)
+      }
+    } finally {
+      sessions.create = originalCreate
+      supabase.restore()
+    }
+  }
+})
+
+test('paying the agenda gives 30 days, turns it on, and is applied once', async () => {
+  const seen = new Set<string>()
+  const log = console.log
+  console.log = () => {}
+  const supabase = fakeSupabase((call) => {
+    if (call.table === 'stripe_events' && call.method === 'POST') {
+      const id = String(call.body?.id)
+      if (seen.has(id)) return { status: 409, body: { code: '23505', message: 'duplicate key value' } }
+      seen.add(id)
+      return { status: 201 }
+    }
+    if (call.table === 'plans') return { body: [appointmentsPack] }
+    if (call.table === 'tenant_addons' && call.method === 'GET') return { body: [] }
+    if (call.table === 'appointment_settings' && call.method === 'GET') return { body: [{ tenant_id: 'tenant-1' }] }
+    return undefined
+  })
+  try {
+    const metadata = { tenant_id: 'tenant-1', plan_id: 'citas_1000', plan_kind: 'addon', user_id: 'user-1' }
+    const event = signedCheckoutEvent('evt_citas', { id: 'cs_citas_1', metadata })
+    const before = Date.now()
+    await handleStripeWebhook(event.body, event.signature)
+    await handleStripeWebhook(event.body, event.signature)
+
+    const inserts = supabase.calls.filter((call) => call.table === 'tenant_addons' && call.method === 'POST')
+    assert.equal(inserts.length, 1)
+    const row = inserts[0].body as Record<string, string>
+    assert.equal(row.feature, 'appointments')
+    assert.equal(row.stripe_session_id, 'cs_citas_1')
+    assert.equal(Date.parse(row.ends_at) - Date.parse(row.starts_at), 30 * DAY)
+    assert.ok(Date.parse(row.starts_at) >= before)
+    const switched = supabase.calls.filter((call) => call.table === 'appointment_settings' && call.method === 'PATCH')
+    assert.equal(switched.length, 1)
+    assert.equal(switched[0].body?.enabled, true)
+    // The plan and the conversations are not touched
+    assert.equal(supabase.calls.some((call) => call.table === 'subscriptions' || call.table === 'conversation_credits'), false)
+  } finally {
+    console.log = log
+    supabase.restore()
+  }
+})
+
+test('paying the agenda again before it ends adds 30 days after the current end', async () => {
+  const now = new Date('2026-12-20T12:00:00Z')
+  const currentEnd = '2027-01-10T12:00:00.000Z'
+  const supabase = fakeSupabase((call) => {
+    if (call.table === 'plans') return { body: [appointmentsPack] }
+    if (call.table === 'tenant_addons' && call.method === 'GET') return { body: [{ starts_at: '2026-12-11T12:00:00.000Z', ends_at: currentEnd }] }
+    if (call.table === 'appointment_settings' && call.method === 'GET') return { body: [{ tenant_id: 'tenant-1' }] }
+    return undefined
+  })
+  try {
+    const result = await activateAddon({ tenantId: 'tenant-1', planId: 'citas_1000', sessionId: 'cs_citas_2' }, now)
+    const row = supabase.calls.find((call) => call.table === 'tenant_addons' && call.method === 'POST')?.body as Record<string, string>
+    assert.equal(row.starts_at, currentEnd)
+    assert.equal(result.endsAt, new Date(Date.parse(currentEnd) + 30 * DAY).toISOString())
+  } finally {
+    supabase.restore()
+  }
+})
+
+test('the agenda can be on only while it is paid and the plan is in force', async () => {
+  const paid = [{ starts_at: '2026-11-01T00:00:00.000Z', ends_at: '2026-12-01T00:00:00.000Z' }]
+  for (const [label, status, addons, expected] of [
+    ['pagada y paquete activo', billingStatus(), paid, { active: true, planActive: true }],
+    ['pagada pero paquete vencido', billingStatus({ has_access: false }), paid, { active: false, planActive: false }],
+    ['sin pagar', billingStatus(), [], { active: false, planActive: true }],
+  ] as const) {
+    const supabase = fakeSupabase((call) => {
+      if (call.table === 'tenant_billing_status') return { body: [status] }
+      if (call.table === 'plans') return { body: [{ ...trialPlan, name: 'Prueba gratis' }] }
+      if (call.table === 'tenant_addons') return { body: addons }
+      return undefined
+    })
+    try {
+      const access = await getAppointmentsAccess('tenant-1', during)
+      assert.equal(access.active, expected.active, label)
+      assert.equal(access.planActive, expected.planActive, label)
+    } finally {
+      supabase.restore()
+    }
+  }
+})
+
+test('a super admin business has the agenda without paying or an active plan', async () => {
+  const supabase = fakeSupabase((call) => {
+    if (call.table === 'tenants') return { body: [{ created_by: 'owner-super' }] }
+    if (call.table === 'tenant_billing_status') return { body: [billingStatus({ has_access: false })] }
+    if (call.table === 'tenant_addons') return { body: [] }
+    return undefined
+  })
+  // The fake answers every path; the auth one gives the owner's email
+  const fakeFetch = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+    if (String(input).includes('/auth/v1/admin/users/owner-super')) {
+      return new Response(JSON.stringify({ id: 'owner-super', email: 'ManuelGamez92@gmail.com' }), { status: 200 })
+    }
+    return fakeFetch(input, init)
+  }) as typeof fetch
+  try {
+    const access = await getAppointmentsAccess('tenant-super', during)
+    assert.equal(access.active, true)
+    assert.equal(access.superAdmin, true)
+    // Not even the plan is read
+    assert.equal(supabase.calls.some((call) => call.table === 'tenant_billing_status'), false)
+  } finally {
+    globalThis.fetch = fakeFetch
+    supabase.restore()
   }
 })

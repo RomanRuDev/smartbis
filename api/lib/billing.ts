@@ -1,7 +1,9 @@
 import Stripe from 'stripe'
 import { AppError } from './accountSecurity.js'
+import { setAppointmentsEnabled } from './appointments.js'
 import { appPublicUrl, sendPlanPaidEmail } from './mailer.js'
 import { restRequest } from './supabaseRest.js'
+import { isSuperAdminTenant } from './superAdmins.js'
 
 // Plans, subscriptions and the conversations the bot answers, from the Supabase
 // tables plans, subscriptions, bot_conversations and the view
@@ -256,14 +258,21 @@ export async function createPlanCheckout(input: { tenantId: string; userId: stri
 
   const plan = await getPlan(input.planId)
   const isExtra = plan?.kind === 'extra'
-  const sellable = plan && plan.is_active && plan.price_cents > 0 && plan.conversations > 0 &&
-    (isExtra || (plan.kind === 'base' && plan.duration_days))
+  const addonFeature = plan?.kind === 'addon' ? featureOfAddon(plan.id) : null
+  const sellable = plan && plan.is_active && plan.price_cents > 0 && (
+    addonFeature
+      ? Boolean(plan.duration_days)
+      : plan.conversations > 0 && (isExtra || (plan.kind === 'base' && plan.duration_days))
+  )
   if (!plan || !sellable) {
     throw new AppError(400, 'Ese paquete no está disponible.', 'plan_unavailable')
   }
-  // Extra conversations add to a plan: they are sold only while one is active
+  // Extra conversations and features add to a plan: they are sold only while one is active
   if (isExtra && !status.active) {
     throw new AppError(403, 'Necesitas un paquete activo para comprar conversaciones extra.', 'plan_required')
+  }
+  if (addonFeature && !status.active) {
+    throw new AppError(403, 'Necesitas un paquete activo (Básico o Premium) para contratar la agenda de citas.', 'plan_required')
   }
 
   const metadata = { tenant_id: input.tenantId, plan_id: plan.id, plan_kind: plan.kind, user_id: input.userId }
@@ -279,16 +288,19 @@ export async function createPlanCheckout(input: { tenantId: string; userId: stri
         unit_amount: plan.price_cents,
         product_data: {
           name: `Smartbis · ${plan.name}`,
-          description: isExtra
-            ? `${plan.conversations} conversaciones extra del bot. No vencen: se usan cuando se agotan las de tu paquete, mientras esté activo.`
-            : `${plan.conversations} conversaciones del bot por ${plan.duration_days} días`,
+          description: addonFeature
+            ? `Agenda de citas con tu bot por ${plan.duration_days} días, aparte de tu paquete. No incluye conversaciones.`
+            : isExtra
+              ? `${plan.conversations} conversaciones extra del bot. No vencen: se usan cuando se agotan las de tu paquete, mientras esté activo.`
+              : `${plan.conversations} conversaciones del bot por ${plan.duration_days} días`,
         },
       },
     }],
     metadata,
     payment_intent_data: { metadata },
-    success_url: `${appPublicUrl()}/?pago=${isExtra ? 'extra' : 'exitoso'}`,
-    cancel_url: `${appPublicUrl()}/?pago=cancelado`,
+    // The agenda's purchase comes back to the agenda page (Dashboard reads ?pago=citas)
+    success_url: `${appPublicUrl()}/?pago=${addonFeature ? 'citas' : isExtra ? 'extra' : 'exitoso'}`,
+    cancel_url: `${appPublicUrl()}/?pago=${addonFeature ? 'citas_cancelado' : 'cancelado'}`,
   })
   if (!session.url) throw new Error('Stripe no devolvió la página de pago')
   return { url: session.url }
@@ -372,6 +384,103 @@ export async function addExtraConversations(input: { tenantId: string; planId: s
   return { planName: plan.name, conversations: plan.conversations }
 }
 
+// ===== Features paid apart from the plan (plans.kind = 'addon') =====
+
+export type AddonFeature = 'appointments'
+
+// citas_1000 (and any later citas_*) enables the agenda
+export function featureOfAddon(planId: string): AddonFeature | null {
+  return planId.startsWith('citas_') ? 'appointments' : null
+}
+
+type AddonRow = { starts_at: string; ends_at: string }
+
+// Purchases of the feature not over yet (the current one and any paid in advance)
+async function getUnexpiredAddons(tenantId: string, feature: AddonFeature, now: Date) {
+  return restRequest<AddonRow[]>('tenant_addons', {
+    query: {
+      select: 'starts_at,ends_at',
+      tenant_id: `eq.${tenantId}`,
+      feature: `eq.${feature}`,
+      ends_at: `gt.${now.toISOString()}`,
+      order: 'ends_at.desc',
+    },
+  })
+}
+
+export type AppointmentsAccess = {
+  // The agenda can be turned on now
+  active: boolean
+  // The business has a plan in force (trial, Básico, Premium); without it the agenda cannot be bought
+  planActive: boolean
+  // Accounts without plans (registered before them) have every feature
+  unlimited: boolean
+  // Smartbis super admins: always on, never asked to pay
+  superAdmin: boolean
+  // When the paid agenda ends (null: not paid, or unlimited)
+  endsAt: string | null
+}
+
+// The agenda works while its 30 days are running and the plan is in force.
+// A failed lookup counts as not paid, so it is never turned on by mistake.
+export async function getAppointmentsAccess(tenantId: string, now = new Date()): Promise<AppointmentsAccess> {
+  if (await isSuperAdminTenant(tenantId, now.getTime())) {
+    return { active: true, planActive: true, unlimited: false, superAdmin: true, endsAt: null }
+  }
+  const status = await getTenantBillingStatus(tenantId, now)
+  if (status.kind === 'unlimited') return { active: true, planActive: true, unlimited: true, superAdmin: false, endsAt: null }
+
+  let addons: AddonRow[] = []
+  try {
+    addons = await getUnexpiredAddons(tenantId, 'appointments', now)
+  } catch (error) {
+    console.error('[billing] no se pudo leer el paquete de agenda', { tenantId, error: error instanceof Error ? error.message : error })
+  }
+  const paid = addons.some((addon) => new Date(addon.starts_at).getTime() <= now.getTime())
+  return {
+    active: status.active && paid,
+    planActive: status.active,
+    unlimited: false,
+    superAdmin: false,
+    endsAt: addons[0]?.ends_at || null,
+  }
+}
+
+// A paid feature lasts its days (30) from the payment, or from the end of the
+// one still running: paying early adds days, it never loses them. The Stripe
+// session is unique in the table, so the same payment never adds twice. Paying
+// the agenda also turns it on.
+export async function activateAddon(input: { tenantId: string; planId: string; sessionId: string; userId?: string }, now = new Date()) {
+  const plan = await getPlan(input.planId)
+  const feature = plan?.kind === 'addon' ? featureOfAddon(plan.id) : null
+  if (!plan || !feature || !plan.duration_days) throw new Error(`El paquete "${input.planId}" no existe en plans`)
+
+  const [latest] = await getUnexpiredAddons(input.tenantId, feature, now)
+  const startsAt = latest ? new Date(latest.ends_at) : now
+  let endsAt = new Date(startsAt.getTime() + plan.duration_days * DAY_MS).toISOString()
+  try {
+    await restRequest('tenant_addons', {
+      method: 'POST',
+      body: {
+        tenant_id: input.tenantId,
+        plan_id: plan.id,
+        feature,
+        starts_at: startsAt.toISOString(),
+        ends_at: endsAt,
+        stripe_session_id: input.sessionId,
+        ...(input.userId ? { purchased_by: input.userId } : {}),
+      },
+      headers: { Prefer: 'return=minimal' },
+    })
+  } catch (error) {
+    // Already saved by an earlier try whose next step failed: only that step is left
+    if (!isUniqueViolation(error)) throw error
+    endsAt = latest?.ends_at || endsAt
+  }
+  if (feature === 'appointments') await setAppointmentsEnabled(input.tenantId, true, 'stripe')
+  return { planName: plan.name, endsAt }
+}
+
 // Each Stripe event is applied once: its id is recorded before the work and
 // removed if the work fails, so Stripe's retry can apply it again
 async function claimStripeEvent(event: Stripe.Event) {
@@ -429,6 +538,18 @@ export async function handleStripeWebhook(rawBody: Buffer | undefined, signature
   }
 
   if (!(await claimStripeEvent(event))) return
+
+  // A feature (Agenda de citas) is active for its days; it does not touch the plan
+  if (session.metadata?.plan_kind === 'addon') {
+    try {
+      const added = await activateAddon({ tenantId, planId, sessionId: session.id, userId: session.metadata?.user_id || undefined })
+      console.log(`[billing] ${planId} activo para tenant ${tenantId} hasta ${added.endsAt} (sesión ${session.id})`)
+    } catch (error) {
+      await restRequest('stripe_events', { method: 'DELETE', query: { id: `eq.${event.id}` } }).catch(() => {})
+      throw error
+    }
+    return
+  }
 
   // A pack of extra conversations adds to the balance; it does not touch the plan
   if (session.metadata?.plan_kind === 'extra') {

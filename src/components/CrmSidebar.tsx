@@ -13,6 +13,7 @@ import {
   ShoppingCart,
   ScrollText,
   Bell,
+  CalendarDays,
 } from 'lucide-react'
 import type { MetaStatusResponse } from '@/lib/api'
 import LogoSb from '../assets/logosb.png'
@@ -35,6 +36,7 @@ const items: Array<{
   { id: 'chats', label: 'Chats', icon: MessageCircle, hint: 'Messenger Facebook' },
   { id: 'docs', label: 'Prompt y Documentos', icon: FileText, hint: 'Prompts, MD' },
   { id: 'settings', label: 'Conectar Messenger', icon: Settings2, hint: 'Facebook login' },
+  { id: 'appointments', label: 'Citas', icon: CalendarDays, hint: 'Agenda y calendario' },
   { id: 'operations', label: 'Operaciones', icon: ShoppingCart, hint: 'Punto de Venta · Inventario' },
 ]
 
