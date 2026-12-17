@@ -14,6 +14,7 @@ import {
 import { cn } from '@/lib/utils'
 import { shouldShowConnectPage } from '@/lib/metaPageSelection'
 import type { MetaBotState, MetaStatusResponse } from '@/lib/api'
+import WhatsAppBusinessCard from '@/components/WhatsAppBusinessCard'
 
 type CrmSettingsViewProps = {
   status: MetaStatusResponse | null
@@ -345,6 +346,8 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
         ) : null}
 
         <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.45fr)_minmax(280px,0.85fr)]">
+          {/* Canales: Facebook y, justo debajo, WhatsApp Business */}
+          <div className="min-w-0 space-y-5">
           <div className="rounded-3xl border border-[#255078] bg-[#0f3151]/90 p-5 shadow-xl shadow-black/10 sm:p-7">
             <div className="mb-6 flex items-start justify-between gap-4">
               <div>
@@ -495,6 +498,9 @@ export default function CrmSettingsView(props: CrmSettingsViewProps) {
                 {fbPagesFetched && fbPagesFetched.length > 0 ? 'Volver a iniciar sesión con Facebook' : 'Iniciar sesión con Facebook'}
               </button>
             </div>
+          </div>
+
+          <WhatsAppBusinessCard />
           </div>
 
           <div className="space-y-4">

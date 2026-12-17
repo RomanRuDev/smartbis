@@ -618,6 +618,92 @@ export async function requestMetaAdsPermission(): Promise<void> {
   })
 }
 
+// ============ WhatsApp Business (Cloud API) ============
+export type WhatsAppNumberOption = {
+  phoneNumberId: string
+  wabaId: string
+  wabaName?: string
+  displayPhoneNumber?: string
+  verifiedName?: string
+  qualityRating?: string
+}
+
+export type WhatsAppBusinessStatus = {
+  linked: boolean
+  state: 'START' | 'PAUSE'
+  subscribed: boolean
+  phoneNumberId?: string
+  displayPhoneNumber?: string
+  verifiedName?: string
+  wabaName?: string
+  qualityRating?: string
+  registerError?: string
+  tokenExpiresAt?: string
+  linkedAt?: string
+  candidates: WhatsAppNumberOption[]
+  embeddedSignup: boolean
+}
+
+export async function getWhatsAppBusinessStatus() {
+  return requestJson<WhatsAppBusinessStatus>('/api/whatsapp-business/status')
+}
+
+/** Abre la ventana de Facebook para autorizar WhatsApp Business y espera a que termine. */
+export async function authorizeWhatsAppBusiness(): Promise<{ ok: boolean; error?: string; numbers?: number; connected?: boolean }> {
+  // Abrir la ventana antes de cualquier await conserva el gesto del usuario
+  const popup = window.open(
+    'about:blank',
+    'smartbis_wa_oauth_popup',
+    'width=880,height=760,resizable=yes,scrollbars=yes,status=no,menubar=no,toolbar=no',
+  )
+  if (!popup) {
+    throw new Error('Tu navegador bloqueó la ventana de Facebook. Permite ventanas emergentes para Smartbis e inténtalo de nuevo.')
+  }
+  try {
+    const { url } = await requestJson<{ url: string }>('/api/whatsapp-business/oauth/url')
+    popup.location.href = url
+  } catch (error) {
+    popup.close()
+    throw error
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (result: { ok: boolean; error?: string; numbers?: number; connected?: boolean } | Error) => {
+      if (settled) return
+      settled = true
+      window.removeEventListener('message', onMessage)
+      clearInterval(closedTimer)
+      clearTimeout(giveUpTimer)
+      if (result instanceof Error) reject(result)
+      else resolve(result)
+    }
+    function onMessage(ev: MessageEvent) {
+      const data = ev?.data as { source?: string; ok?: boolean; error?: string; numbers?: number; connected?: boolean } | null
+      if (!data || typeof data !== 'object' || data.source !== 'smartbis_wa_oauth') return
+      finish({ ok: Boolean(data.ok), error: data.error, numbers: data.numbers, connected: data.connected })
+    }
+    window.addEventListener('message', onMessage)
+    // Si la ventana se cierra sin avisar, el estado dirá si se conectó
+    const closedTimer = setInterval(() => {
+      if (popup.closed) setTimeout(() => finish({ ok: false, error: 'closed' }), 800)
+    }, 500)
+    const giveUpTimer = setTimeout(() => finish(new Error('La autorización de Facebook tardó demasiado. Vuelve a intentarlo.')), 10 * 60 * 1000)
+  })
+}
+
+export async function connectWhatsAppBusinessNumber(phoneNumberId: string) {
+  return requestJson<WhatsAppBusinessStatus>('/api/whatsapp-business/connect', { method: 'POST', body: { phoneNumberId } })
+}
+
+export async function setWhatsAppBusinessBotState(state: 'START' | 'PAUSE') {
+  return requestJson<WhatsAppBusinessStatus>('/api/whatsapp-business/state', { method: 'PUT', body: { state } })
+}
+
+export async function disconnectWhatsAppBusiness() {
+  return requestJson<WhatsAppBusinessStatus>('/api/whatsapp-business/disconnect', { method: 'POST', body: {} })
+}
+
 export async function syncMetaAds() {
   return requestJson<MetaAdsSyncResult>('/api/meta/ads/sync', { method: 'POST', body: {} })
 }

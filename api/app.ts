@@ -29,6 +29,14 @@ import { isUsableCatalogDocumentName } from './lib/catalogDocument.js'
 import { AppError, assertRateLimit, clientIp, takeRateLimit } from './lib/accountSecurity.js'
 import { getWhatsAppStatus, notifyRegistration, sendWhatsAppTest, setWhatsAppRecipient, startWhatsApp } from './lib/whatsappNotifications.js'
 import {
+  completeWhatsAppOAuth,
+  connectWhatsAppNumber,
+  disconnectWhatsApp,
+  getWhatsAppBusinessStatus,
+  setWhatsAppBotState,
+  type WhatsAppOAuthResult,
+} from './lib/whatsappBusiness.js'
+import {
   adminSendMessage,
   buildOAuthLoginURL,
   debugAccessToken,
@@ -741,6 +749,51 @@ h1{margin:0 0 10px;font-size:18px;color:#f8fafc}p{margin:0;color:#94a3b8;font-si
   }).send(html)
 }
 
+// Callback de la ventana para conectar WhatsApp Business: guarda el token y los
+// números autorizados, avisa a la ventana que la abrió y se cierra
+async function handleWhatsAppOAuthCallback(res: Response, tenantId: string, code: string, oauthError: string) {
+  let result: WhatsAppOAuthResult
+  if (oauthError) result = { ok: false, error: oauthError }
+  else if (!code) result = { ok: false, error: 'no_code' }
+  else {
+    try {
+      result = await completeWhatsAppOAuth(tenantId, code)
+    } catch (e) {
+      console.error('[whatsapp] callback error', (e as Error)?.message || e)
+      result = { ok: false, error: 'connect_failed' }
+    }
+  }
+  const payload = { source: 'smartbis_wa_oauth', ...result }
+  const payloadSafe = JSON.stringify(payload).replace(/</g, '\\u003C').replace(/>/g, '\\u003E')
+  const title = result.ok ? 'WhatsApp autorizado' : 'WhatsApp no conectado'
+  const msg = result.ok
+    ? 'Listo. Puedes cerrar esta ventana; Smartbis terminará de conectar tu número.'
+    : result.error === 'no_numbers'
+      ? 'Facebook no devolvió ningún número de WhatsApp Business. Cierra esta ventana y vuelve a intentarlo eligiendo tu cuenta y tu número.'
+      : 'No se completó la conexión con WhatsApp. Cierra esta ventana e inténtalo de nuevo.'
+  const html = `<!doctype html><html lang="es"><head><meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>${title} · Smartbis</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;min-height:100vh;background:#0b1220;color:#e2e8f0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial}
+.wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:28px}
+.card{max-width:520px;width:100%;border-radius:22px;border:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.02);padding:28px;text-align:center}
+h1{margin:0 0 10px;font-size:18px;color:#f8fafc}p{margin:0;color:#94a3b8;font-size:14px;line-height:1.5}
+</style></head><body>
+<div class="wrap"><div class="card"><h1>${title}</h1><p>${msg}</p></div></div>
+<script>
+(function(){
+  var PAYLOAD = ${payloadSafe};
+  try { if (window.opener && window.opener !== window) window.opener.postMessage(PAYLOAD, '*'); } catch (_e) {}
+  setTimeout(function(){ try { window.close(); } catch (_e) {} }, ${result.ok ? 400 : 4000});
+})();
+</script></body></html>`
+  res.status(200).header({
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store, no-cache, must-revalidate, private, max-age=0',
+  }).send(html)
+}
+
 // Callback OAuth Login Facebook (después de aceptar permisos)
 //
 // IMPORTANTE TENANT ID: NO hardcodear tenantId a '0308261' xq el JWT del
@@ -771,6 +824,10 @@ app.get('/api/webhooks/facebook/oauth/callback', async (req: Request, res: Respo
 
     if (purpose === 'ads') {
       await handleAdsOAuthCallback(res, tenantId, code, error)
+      return
+    }
+    if (purpose === 'whatsapp') {
+      await handleWhatsAppOAuthCallback(res, tenantId, code, error)
       return
     }
 
@@ -960,6 +1017,50 @@ app.post('/api/meta/pages/retry', requireAuth, csGuard(CS_ADMIN_ROLES), async (_
 app.get('/api/meta/ads/oauth/url', requireAuth, csGuard(CS_ADMIN_ROLES), async (_req: Request, res: Response) => {
   const user = res.locals.user as DbAuthUser
   res.status(200).json({ url: buildOAuthLoginURL(user.tenantId, '/', 'ads') })
+})
+
+// ============================================
+// WHATSAPP BUSINESS (Cloud API): conexión del número y estado del bot
+// ============================================
+app.get('/api/whatsapp-business/status', requireAuth, csGuard(CS_ADMIN_ROLES), (_req: Request, res: Response) => {
+  const user = res.locals.user as DbAuthUser
+  res.status(200).json(getWhatsAppBusinessStatus(user.tenantId))
+})
+
+app.get('/api/whatsapp-business/oauth/url', requireAuth, csGuard(CS_ADMIN_ROLES), (_req: Request, res: Response) => {
+  const user = res.locals.user as DbAuthUser
+  res.status(200).json({ url: buildOAuthLoginURL(user.tenantId, '/', 'whatsapp') })
+})
+
+app.post('/api/whatsapp-business/connect', requireAuth, csGuard(CS_ADMIN_ROLES), async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = res.locals.user as DbAuthUser
+    const phoneNumberId = String(req.body?.phoneNumberId || '').trim()
+    if (!/^\d{5,30}$/.test(phoneNumberId)) throw new AppError(400, 'Elige un número de WhatsApp válido.')
+    try {
+      res.status(200).json(await connectWhatsAppNumber(user.tenantId, phoneNumberId))
+    } catch (e) {
+      const status = (e as { status?: number }).status
+      if (status) throw new AppError(status, (e as Error).message)
+      throw e
+    }
+  } catch (e) { next(e) }
+})
+
+app.put('/api/whatsapp-business/state', requireAuth, csGuard(CS_ADMIN_ROLES), (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = res.locals.user as DbAuthUser
+    const state = req.body?.state
+    if (state !== 'START' && state !== 'PAUSE') throw new AppError(400, 'Estado del bot inválido.')
+    res.status(200).json(setWhatsAppBotState(user.tenantId, state))
+  } catch (e) { next(e) }
+})
+
+app.post('/api/whatsapp-business/disconnect', requireAuth, csGuard(CS_ADMIN_ROLES), async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const user = res.locals.user as DbAuthUser
+    res.status(200).json(await disconnectWhatsApp(user.tenantId))
+  } catch (e) { next(e) }
 })
 
 app.post('/api/meta/ads/sync', requireAuth, csGuard(CS_ADMIN_ROLES), async (_req: Request, res: Response, next: NextFunction) => {
