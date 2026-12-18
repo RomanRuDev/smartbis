@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
   import { FilePlus2, Save, Trash2, Bot, Download, PackageCheck, Clock, RefreshCw, PlayCircle, AlertCircle, AlertTriangle, CheckCircle2, MessageSquarePlus, X } from 'lucide-react'
 import DashboardChatPanel from '@/components/DashboardChatPanel'
 import CrmFloatingNav from '@/components/CrmFloatingNav'
@@ -133,6 +133,12 @@ export default function Dashboard({
   const [metaChats, setMetaChats] = useState<MetaChatItem[]>([])
   const [selectedPSID, setSelectedPSID] = useState<string | null>(null)
   const [selectedMessages, setSelectedMessages] = useState<MetaMessageRow[]>([])
+  // The chat that selectedMessages belong to (differs from selectedPSID while the new one loads)
+  const [selectedMessagesPSID, setSelectedMessagesPSID] = useState<string | null>(null)
+  // The chat the user chose last, read by requests that finish later
+  const selectedPSIDRef = useRef<string | null>(null)
+  const detailRequestRef = useRef(0)
+  const appliedDetailRequestRef = useRef(0)
   const [loadingStatus, setLoadingStatus] = useState(false)
   const [loadingChats, setLoadingChats] = useState(false)
   const [loadingDetail, setLoadingDetail] = useState(false)
@@ -482,7 +488,13 @@ export default function Dashboard({
 
   async function handleSelectChat(psid: string | null, opts?: { silent?: boolean }) {
     const silent = Boolean(opts?.silent)
-    setSelectedPSID(psid)
+    // A silent refresh only reloads the chat that is open now: one that started
+    // for another chat never changes the selection back
+    if (silent && psid !== selectedPSIDRef.current) return
+    if (!silent) {
+      selectedPSIDRef.current = psid
+      setSelectedPSID(psid)
+    }
     if (psid) {
       const target = metaChats.find((c) => c.psid === psid)
       if (target && target.unreadCount > 0) {
@@ -492,25 +504,46 @@ export default function Dashboard({
         void markMetaChatAsRead(psid).catch(() => {})
       }
     }
+    const request = ++detailRequestRef.current
+    // Only the newest answer for the chat on screen is shown; older or other
+    // chats' answers that arrive late are ignored
+    const isCurrent = (p: string) => p === selectedPSIDRef.current && request > appliedDetailRequestRef.current
     void selectChat(
       psid,
       async (p) => {
-        if (!silent) setLoadingDetail(true)
-        setErrorDetail('')
+        if (!silent) {
+          setLoadingDetail(true)
+          setErrorDetail('')
+        }
         try {
           const r = await getMetaChatDetail(p)
-          setSelectedMessages(r.messages)
+          if (isCurrent(p)) {
+            appliedDetailRequestRef.current = request
+            setSelectedMessages(r.messages)
+            setSelectedMessagesPSID(p)
+            setErrorDetail('')
+            setLoadingDetail(false)
+          }
           return r
         } catch (e: any) {
-          if (!silent) setErrorDetail(e?.message || 'Error al cargar conversación.')
+          if (!silent && isCurrent(p)) {
+            appliedDetailRequestRef.current = request
+            // The previous chat's history is not left under this chat's name
+            setSelectedMessages([])
+            setSelectedMessagesPSID(p)
+            setErrorDetail(e?.message || 'Error al cargar conversación.')
+            setLoadingDetail(false)
+          }
           return { psid: p, messages: [] }
-        } finally {
-          setLoadingDetail(false)
         }
       },
       { silent },
     )
-    if (!psid) setSelectedMessages([])
+    if (!psid) {
+      setSelectedMessages([])
+      setSelectedMessagesPSID(null)
+      setLoadingDetail(false)
+    }
   }
 
   async function handleMarkAsRead(psid: string): Promise<void> {
@@ -526,8 +559,10 @@ export default function Dashboard({
     deleteChatLocal(psid)
     setMetaChats((cur) => cur.filter((c) => c.psid !== psid))
     if (selectedPSID === psid) {
+      selectedPSIDRef.current = null
       setSelectedPSID(null)
       setSelectedMessages([])
+      setSelectedMessagesPSID(null)
     }
     try {
       await deleteMetaChat(psid)
@@ -751,6 +786,7 @@ export default function Dashboard({
                 errorChats={errorChats}
                 selectedPSID={selectedPSID}
                 selectedMessages={selectedMessages}
+                selectedMessagesPSID={selectedMessagesPSID}
                 loadingDetail={loadingDetail}
                 errorDetail={errorDetail}
                 onRefreshStatus={handleRefreshStatus}

@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import type { IconType } from 'react-icons'
+import { FaFacebook, FaInstagram, FaWhatsapp } from 'react-icons/fa'
 import {
   Bot,
   UserCircle,
@@ -66,6 +68,8 @@ type CrmChatsViewProps = {
   errorChats: string
   selectedPSID: string | null
   selectedMessages: MetaMessageRow[]
+  // The chat selectedMessages belong to; differs from selectedPSID while the new chat loads
+  selectedMessagesPSID?: string | null
   loadingDetail: boolean
   errorDetail: string
   onRefreshStatus: () => Promise<void>
@@ -115,6 +119,36 @@ function parseAdDocument(markdown: string) {
   }).filter((ad) => ad.title)
 }
 
+// Canales de la bandeja: cada uno con su propia lista de chats
+type ChatChannel = 'facebook' | 'whatsapp' | 'instagram'
+
+const CHAT_CHANNELS: Array<{ id: ChatChannel; label: string; icon: IconType; color: string; emptyTitle: string; emptyDetail: string }> = [
+  {
+    id: 'facebook',
+    label: 'Facebook',
+    icon: FaFacebook,
+    color: '#1877F2',
+    emptyTitle: 'Aún no hay chats de Messenger.',
+    emptyDetail: 'Envía un mensaje a tu página Facebook para que aparezca aquí.',
+  },
+  {
+    id: 'whatsapp',
+    label: 'WhatsApp',
+    icon: FaWhatsapp,
+    color: '#25D366',
+    emptyTitle: 'Aún no hay chats de WhatsApp.',
+    emptyDetail: 'Los chats de WhatsApp Business aparecerán aquí próximamente.',
+  },
+  {
+    id: 'instagram',
+    label: 'Instagram',
+    icon: FaInstagram,
+    color: '#E4405F',
+    emptyTitle: 'Aún no hay chats de Instagram.',
+    emptyDetail: 'Los mensajes directos de Instagram aparecerán aquí próximamente.',
+  },
+]
+
 export default function CrmChatsView(props: CrmChatsViewProps) {
   const {
     status,
@@ -125,6 +159,7 @@ export default function CrmChatsView(props: CrmChatsViewProps) {
     errorChats,
     selectedPSID,
     selectedMessages,
+    selectedMessagesPSID,
     loadingDetail,
     errorDetail,
     onRefreshStatus,
@@ -272,6 +307,13 @@ export default function CrmChatsView(props: CrmChatsViewProps) {
   )
 
   const selectedChatMeta = chats.find((c) => c.psid === selectedPSID) || null
+  // Facebook por defecto; WhatsApp e Instagram todavía no traen chats
+  const [chatChannel, setChatChannel] = useState<ChatChannel>('facebook')
+  const channelChats = chatChannel === 'facebook' ? sortedChats : []
+  const channelCounts: Record<ChatChannel, number> = { facebook: sortedChats.length, whatsapp: 0, instagram: 0 }
+  const activeChannel = CHAT_CHANNELS.find((channel) => channel.id === chatChannel) || CHAT_CHANNELS[0]
+  // Switching chats: the previous history stays blurred under a spinner until the chosen one arrives
+  const switchingChat = Boolean(selectedPSID) && (loadingDetail || (selectedMessagesPSID !== undefined && selectedMessagesPSID !== selectedPSID))
 
   const pendingProofs = useMemo(() => findPaymentProofs(selectedMessages), [selectedMessages])
   const pendingProofIds = useMemo(() => new Set(pendingProofs.map((h) => h.messageId)), [pendingProofs])
@@ -280,7 +322,7 @@ export default function CrmChatsView(props: CrmChatsViewProps) {
     if (chatScrollRef.current) {
       chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight
     }
-  }, [selectedMessages.length, selectedPSID])
+  }, [selectedMessages.length, selectedPSID, selectedMessagesPSID])
 
   const POLL_VISIBLE_MS = 2000
   const POLL_HIDDEN_MS = 10000
@@ -579,28 +621,55 @@ export default function CrmChatsView(props: CrmChatsViewProps) {
         <div className="grid h-screen min-h-0 flex-1 grid-cols-1 gap-0 overflow-hidden lg:grid-cols-[minmax(280px,360px)_1fr]">
           {/* Lista chats */}
           <aside className="flex h-full min-h-0 w-full flex-col overflow-hidden border-r border-[#1a3a5a] bg-[#0e2d4c]">
-          <div className="flex items-center justify-between border-b border-[#1a3a5a] px-4 py-2.5 text-[11px] font-semibold uppercase tracking-[0.25em] text-slate-300">
-            <span>Conversaciones ({sortedChats.length})</span>
-            {loadingChats ? (
-              <RefreshCw className="h-3.5 w-3.5 animate-spin text-[#1090D0]" />
+          <div className="flex items-center gap-2 border-b border-[#1a3a5a] px-3 py-2">
+            <div role="tablist" aria-label="Canal de conversaciones" className="grid flex-1 grid-cols-3 gap-1 rounded-xl border border-[#1a3a5a] bg-[#0b2641] p-1">
+              {CHAT_CHANNELS.map(({ id, label, icon: Icon, color }) => {
+                const selected = chatChannel === id
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    aria-label={`${label}: ${channelCounts[id]} conversaciones`}
+                    title={label}
+                    onClick={() => setChatChannel(id)}
+                    className={cn(
+                      'flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[12px] font-semibold transition',
+                      selected
+                        ? 'border-[#1090D0]/45 bg-[#1090D0]/15 text-white shadow-sm'
+                        : 'border-transparent text-slate-400 hover:bg-[#123659]/70 hover:text-slate-200',
+                    )}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" style={{ color: selected ? color : undefined }} aria-hidden="true" />
+                    <span className="tabular-nums">({channelCounts[id]})</span>
+                  </button>
+                )
+              })}
+            </div>
+            {loadingChats && chatChannel === 'facebook' ? (
+              <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-[#1090D0]" />
             ) : null}
           </div>
           <div className="min-h-0 h-full flex-1 overflow-y-auto px-2 py-2 tech-scrollbar">
-            {errorChats ? (
+            {errorChats && chatChannel === 'facebook' ? (
               <div className="m-2 flex items-start gap-2 rounded-xl border border-rose-400/20 bg-rose-400/10 px-3 py-2 text-[11px] text-rose-200">
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5" />
                 {errorChats}
               </div>
             ) : null}
-            {sortedChats.length === 0 && !loadingChats ? (
+            {channelChats.length === 0 && !(loadingChats && chatChannel === 'facebook') ? (
               <div className="mx-2 mt-3 rounded-xl border border-dashed border-[#25507c] bg-white/[0.02] px-4 py-6 text-center text-[11px] text-slate-400">
-                Aún no hay chats de Messenger.
+                {chatChannel !== 'facebook' ? (
+                  <activeChannel.icon className="mx-auto mb-2 h-5 w-5" style={{ color: activeChannel.color }} aria-hidden="true" />
+                ) : null}
+                {activeChannel.emptyTitle}
                 <br />
-                Envía un mensaje a tu página Facebook para que aparezca aquí.
+                {activeChannel.emptyDetail}
               </div>
             ) : null}
             <ul className="space-y-1">
-              {sortedChats.map((c) => {
+              {channelChats.map((c) => {
                 const active = c.psid === selectedPSID
                 const name = chatDisplayName(c)
                 return (
@@ -718,16 +787,27 @@ export default function CrmChatsView(props: CrmChatsViewProps) {
                 </div>
               </div>
 
-              <div
-                ref={chatScrollRef}
-                className="min-h-0 h-full flex-1 overflow-y-auto px-5 py-4 space-y-3 tech-scrollbar"
-              >
-                {loadingDetail ? (
-                  <div className="flex items-center justify-center py-8 text-[11px] text-slate-400">
-                    <RefreshCw className="mr-2 h-4 w-4 animate-spin text-[#1090D0]" />
+              <div className="relative flex min-h-0 flex-1 flex-col">
+              {switchingChat ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="absolute inset-0 z-10 flex items-center justify-center bg-[#0b2641]/40 backdrop-blur-sm"
+                >
+                  <div className="flex items-center gap-2 rounded-xl border border-[#1a3a5a] bg-[#0f3151]/90 px-4 py-3 text-[12px] text-slate-200 shadow-lg">
+                    <RefreshCw className="h-4 w-4 animate-spin text-[#1090D0]" />
                     Cargando conversación...
                   </div>
-                ) : null}
+                </div>
+              ) : null}
+              <div
+                ref={chatScrollRef}
+                aria-busy={switchingChat}
+                className={cn(
+                  'min-h-0 h-full flex-1 overflow-y-auto px-5 py-4 space-y-3 tech-scrollbar',
+                  switchingChat && 'pointer-events-none select-none',
+                )}
+              >
                 {errorDetail ? (
                   <div className="m-2 flex items-start gap-2 rounded-xl border border-rose-400/20 bg-rose-400/10 px-3 py-2 text-[11px] text-rose-200">
                     <AlertCircle className="mt-0.5 h-3.5 w-3.5" />
@@ -741,13 +821,14 @@ export default function CrmChatsView(props: CrmChatsViewProps) {
                     possibleProof={pendingProofIds.has(m.id)}
                   />
                 ))}
-                {selectedMessages.length === 0 && !loadingDetail ? (
+                {selectedMessages.length === 0 && !switchingChat ? (
                   <div className="mx-auto max-w-md rounded-xl border border-dashed border-[#25507c] bg-white/[0.02] px-4 py-6 text-center text-[11px] text-slate-400">
                     Aún no hay mensajes con este cliente.
                     <br />
                     Cuando envíe un mensaje a tu página Facebook aparecerá aquí.
                   </div>
                 ) : null}
+              </div>
               </div>
 
               {/* Input manual */}
