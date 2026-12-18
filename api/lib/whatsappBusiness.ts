@@ -334,9 +334,17 @@ export async function completeWhatsAppOAuth(tenantId: string, code: string): Pro
 // eligió la cuenta y el número, y avisa cuáles fueron
 export async function completeWhatsAppEmbeddedSignup(
   tenantId: string,
-  input: { code: string; wabaId?: string; phoneNumberId?: string; coexistence: boolean },
+  input: { code: string; wabaId?: string; phoneNumberId?: string; coexistence: boolean; pageUrl?: string },
 ): Promise<WhatsAppOAuthResult> {
-  const short = await exchangeCodeForUserToken(input.code, null)
+  // Un código del SDK se canjea sin redirect_uri; según cómo lo emitió Facebook,
+  // Meta pide la URL de la página o un redirect_uri vacío. Un rechazo por
+  // redirect_uri no gasta el código, así que se prueban las tres
+  let short: Awaited<ReturnType<typeof exchangeCodeForUserToken>> = null
+  for (const redirectUri of [null, input.pageUrl, ''] as Array<string | null | undefined>) {
+    if (redirectUri === undefined) continue
+    short = await exchangeCodeForUserToken(input.code, redirectUri)
+    if (short?.access_token) break
+  }
   if (!short?.access_token) return { ok: false, error: 'token_exchange' }
   const numbers = await saveAuthorization(tenantId, short, {
     coexistence: input.coexistence,

@@ -259,3 +259,34 @@ test('when the business answers from the WhatsApp Business app, the bot stops an
     assert.equal(rows.some((m) => m.mid === 'wamid.after-echo' && m.direction === 'IN'), true)
   })
 })
+
+test('if Meta refuses the assistant code without redirect_uri, it retries with the page URL', async () => {
+  const { completeWhatsAppEmbeddedSignup } = await import('./whatsappBusiness.js')
+  const tenantId = 'wa-test-signup-retry'
+  writeConfig(tenantId, { phoneNumberId: undefined, accessToken: undefined, wabaId: undefined })
+  const originalFetch = globalThis.fetch
+  const exchanges: Array<string | null> = []
+  globalThis.fetch = (async (input: string | URL) => {
+    const url = new URL(String(input))
+    const p = url.pathname
+    if (p.endsWith('/oauth/access_token')) {
+      if (!url.searchParams.get('code')) return Response.json({ access_token: 'long', expires_in: 5184000 })
+      exchanges.push(url.searchParams.get('redirect_uri'))
+      return url.searchParams.get('redirect_uri') === 'https://www.smartbis.ai/'
+        ? Response.json({ access_token: 'es-token' })
+        : Response.json({ error: { message: 'Error validating verification code' } }, { status: 400 })
+    }
+    if (p.endsWith('/me/businesses')) return Response.json({ data: [] })
+    if (p.endsWith('/WABA8/phone_numbers')) return Response.json({ data: [{ id: '4444444444', display_phone_number: '+52 662 444 4444', platform_type: 'CLOUD_API' }] })
+    if (p.endsWith('/4444444444')) return Response.json({ display_phone_number: '+52 662 444 4444', platform_type: 'CLOUD_API' })
+    return Response.json({ success: true })
+  }) as typeof fetch
+  try {
+    const result = await completeWhatsAppEmbeddedSignup(tenantId, { code: 'sdk-code', wabaId: 'WABA8', coexistence: false, pageUrl: 'https://www.smartbis.ai/' })
+    assert.deepEqual(exchanges, [null, 'https://www.smartbis.ai/'])
+    assert.equal(result.connected, true)
+    assert.equal(getWhatsAppBusinessStatus(tenantId).phoneNumberId, '4444444444')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
