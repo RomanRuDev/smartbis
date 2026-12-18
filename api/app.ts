@@ -1057,6 +1057,7 @@ app.post('/api/whatsapp-business/embedded-signup', requireAuth, csGuard(CS_ADMIN
         wabaId: wabaId || undefined,
         phoneNumberId: phoneNumberId || undefined,
         coexistence: req.body?.coexistence === true,
+        pageUrl: /^https:\/\/[^\s]{1,500}$/.test(String(req.body?.pageUrl || '')) ? String(req.body.pageUrl) : undefined,
       })
     } catch (e) {
       console.error('[whatsapp] embedded signup error', (e as Error)?.message || e)

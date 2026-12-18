@@ -1105,9 +1105,15 @@ export async function exchangeCodeForUserToken(code: string, redirectUri: string
       + `&code=${encodeURIComponent(code)}`
     const r = await fetch(url)
     const data = await r.json() as any
-    if (!r.ok || data?.error) return null
+    if (!r.ok || data?.error) {
+      console.warn('[meta] Meta rechazó canjear el código de Facebook:', String(data?.error?.message || `HTTP ${r.status}`).slice(0, 300))
+      return null
+    }
     return data
-  } catch { return null }
+  } catch (e) {
+    console.warn('[meta] no se pudo canjear el código de Facebook:', (e as Error)?.message)
+    return null
+  }
 }
 
 export async function exchangeLongLivedUserToken(shortLivedToken: string): Promise<{ access_token: string; token_type?: string; expires_in?: number } | null> {

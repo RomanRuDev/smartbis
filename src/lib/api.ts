@@ -809,7 +809,9 @@ export function startWhatsAppEmbeddedSignup(
 export type WhatsAppEmbeddedSignupResult = { ok: boolean; error?: string; numbers?: number; connected?: boolean; status: WhatsAppBusinessStatus }
 
 export async function completeWhatsAppEmbeddedSignup(input: { code: string; wabaId?: string; phoneNumberId?: string; coexistence: boolean }) {
-  return requestJson<WhatsAppEmbeddedSignupResult>('/api/whatsapp-business/embedded-signup', { method: 'POST', body: input })
+  // La página donde se abrió el asistente: Meta puede pedirla para canjear el código
+  const pageUrl = window.location.href.split('#')[0]
+  return requestJson<WhatsAppEmbeddedSignupResult>('/api/whatsapp-business/embedded-signup', { method: 'POST', body: { ...input, pageUrl } })
 }
 
 export async function connectWhatsAppBusinessNumber(phoneNumberId: string) {
